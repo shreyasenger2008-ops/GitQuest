@@ -107,7 +107,7 @@ async def _update_job(
     await session.commit()
 
 
-async def run_repository_sync(job_id: int) -> None:
+async def run_repository_sync(job_id: int, override_token: str | None = None) -> None:
     """Execute full bounded sync and analytics computation for a SyncJob."""
     settings = get_settings()
     async with AsyncSessionLocal() as session:
@@ -120,8 +120,8 @@ async def run_repository_sync(job_id: int) -> None:
             session, job, status="running", stage="Fetching repository metadata", progress_pct=10
         )
 
-        token: str | None = None
-        if job.requested_by_user_id:
+        token: str | None = override_token or None
+        if not token and job.requested_by_user_id:
             user = await session.get(User, job.requested_by_user_id)
             if user and user.access_token_encrypted:
                 token = decrypt_token(user.access_token_encrypted)
@@ -194,6 +194,10 @@ async def run_repository_sync(job_id: int) -> None:
             )
 
             # Clear previous sync snapshot rows for idempotent refresh
+            pr_ids_subq = select(PullRequest.id).where(PullRequest.repository_id == repo.id)
+            await session.execute(
+                delete(PRReview).where(PRReview.pull_request_id.in_(pr_ids_subq))
+            )
             await session.execute(
                 delete(RepoContributor).where(RepoContributor.repository_id == repo.id)
             )

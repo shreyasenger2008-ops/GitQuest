@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { Compass, GitCompare, HelpCircle, Layers, Sparkles, X } from "lucide-react";
 
@@ -51,9 +51,9 @@ const EXPLORE_STEPS: TourStep[] = [
   {
     id: "auth-mode",
     selector: '[data-tour="nav-auth"]',
-    title: "Public Mode vs. GitHub OAuth",
+    title: "Public Mode & GitHub API Settings",
     description:
-      "Browse cached repos immediately in Public Mode, or sign in with GitHub OAuth for 5,000/hr GraphQL rate limits and PR review graphs.",
+      "Browse cached repos immediately in Public Mode, or click this button to add a session GitHub PAT for 5,000/hr GraphQL depth.",
     placement: "bottom",
     icon: "help",
   },
@@ -146,6 +146,7 @@ export function SiteGuideTour({
 }) {
   const location = useLocation();
   const [stepIdx, setStepIdx] = useState(0);
+  const [activeSteps, setActiveSteps] = useState<TourStep[]>([]);
   const [rect, setRect] = useState<DOMRect | null>(null);
 
   const rawSteps = location.pathname.startsWith("/repo/")
@@ -154,13 +155,48 @@ export function SiteGuideTour({
     ? COMPARE_STEPS
     : EXPLORE_STEPS;
 
-  // Keep only steps whose target element currently exists in the DOM
-  const activeSteps = rawSteps.filter((s) => document.querySelector(s.selector) !== null);
   const currentStep = activeSteps[stepIdx] ?? activeSteps[0] ?? null;
 
+  // Reset to step 0 when opened or route changes
   useEffect(() => {
     setStepIdx(0);
   }, [open, location.pathname]);
+
+  // Dynamically discover mounted [data-tour] targets even across Suspense / async queries
+  const syncAvailableSteps = useCallback(() => {
+    if (!open) return;
+    const found = rawSteps.filter((s) => {
+      const el = document.querySelector(s.selector);
+      if (!el) return false;
+      const box = el.getBoundingClientRect();
+      return box.width > 0 && box.height > 0;
+    });
+    setActiveSteps((prev) => {
+      if (
+        prev.length === found.length &&
+        prev.every((p, idx) => p.id === found[idx]?.id)
+      ) {
+        return prev;
+      }
+      return found;
+    });
+  }, [open, rawSteps]);
+
+  useEffect(() => {
+    if (!open) {
+      setActiveSteps([]);
+      setRect(null);
+      return;
+    }
+    syncAvailableSteps();
+    const observer = new MutationObserver(syncAvailableSteps);
+    observer.observe(document.body, { childList: true, subtree: true });
+    const pollId = window.setInterval(syncAvailableSteps, 250);
+    return () => {
+      observer.disconnect();
+      window.clearInterval(pollId);
+    };
+  }, [open, syncAvailableSteps]);
 
   const measureTarget = useCallback(() => {
     if (!open || !currentStep) {
@@ -172,22 +208,35 @@ export function SiteGuideTour({
       setRect(null);
       return;
     }
-    setRect(el.getBoundingClientRect());
+    const box = el.getBoundingClientRect();
+    if (box.width > 0 && box.height > 0) {
+      setRect(box);
+    }
   }, [open, currentStep]);
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (!open || !currentStep) return;
     const el = document.querySelector(currentStep.selector);
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
     }
-    const timer = window.setTimeout(measureTarget, 180);
     measureTarget();
+
+    // Track target smoothly during scroll animation
+    let rafId = 0;
+    const started = performance.now();
+    const tick = () => {
+      measureTarget();
+      if (performance.now() - started < 550) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+    rafId = window.requestAnimationFrame(tick);
 
     window.addEventListener("resize", measureTarget);
     window.addEventListener("scroll", measureTarget, true);
     return () => {
-      window.clearTimeout(timer);
+      window.cancelAnimationFrame(rafId);
       window.removeEventListener("resize", measureTarget);
       window.removeEventListener("scroll", measureTarget, true);
     };
@@ -209,7 +258,52 @@ export function SiteGuideTour({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, stepIdx, activeSteps.length, onClose]);
 
-  if (!open || !currentStep || !rect) return null;
+  if (!open) return null;
+
+  // Fallback centered card while page data loads or if no anchors are mounted yet
+  if (!currentStep || !rect) {
+    return (
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Site Guide"
+        onClick={onClose}
+      >
+        <div
+          className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-5 shadow-xl"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Compass className="h-4 w-4 text-[var(--data-primary)]" />
+              <h3 className="text-sm font-semibold text-slate-900">GitQuest Guide</h3>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close guide"
+              className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <p className="mt-2 text-xs leading-relaxed text-slate-600">
+            Waiting for page sections to load, or no tour targets are visible on this view yet.
+          </p>
+          <div className="mt-4 flex justify-end">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const pad = 6;
   const spotX = Math.max(4, rect.left - pad);
@@ -220,7 +314,7 @@ export function SiteGuideTour({
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const cardWidth = Math.min(340, vw - 24);
-  const cardHeightEstimate = 178;
+  const cardHeightEstimate = 182;
 
   let popLeft = spotX;
   let popTop = spotY + spotH + 12;
@@ -240,7 +334,6 @@ export function SiteGuideTour({
 
   return (
     <div className="fixed inset-0 z-50" role="dialog" aria-modal="true" aria-label="Site Guide">
-      {/* Backdrop with rounded spotlight cutout */}
       <svg className="pointer-events-auto fixed inset-0 h-full w-full" onClick={onClose}>
         <defs>
           <mask id="gitquest-tour-mask">
@@ -268,7 +361,6 @@ export function SiteGuideTour({
         />
       </svg>
 
-      {/* Floating Tour Popover Card */}
       <div
         style={{ left: popLeft, top: popTop, width: cardWidth }}
         className="fixed z-50 rounded-xl border border-slate-200 bg-white p-4 shadow-xl"

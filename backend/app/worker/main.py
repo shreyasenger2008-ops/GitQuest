@@ -24,10 +24,10 @@ class WorkerSettings:
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
 
 
-async def enqueue_sync_job(job_id: int) -> None:
+async def enqueue_sync_job(job_id: int, override_token: str | None = None) -> None:
     """Enqueue sync job to ARQ/Redis when enabled, else execute asynchronously in-process."""
     settings = get_settings()
-    if settings.use_arq_worker:
+    if settings.use_arq_worker and not override_token:
         try:
             pool = await create_pool(RedisSettings.from_dsn(settings.redis_url))
             await pool.enqueue_job("arq_sync_repository", job_id)
@@ -36,6 +36,6 @@ async def enqueue_sync_job(job_id: int) -> None:
         except Exception:
             pass
 
-    task = asyncio.create_task(run_repository_sync(job_id))
+    task = asyncio.create_task(run_repository_sync(job_id, override_token=override_token))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)

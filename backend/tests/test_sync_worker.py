@@ -1,0 +1,284 @@
+"""Tests for the async repository sync worker, mocked GitHub client, and webhook routes."""
+
+import hashlib
+import hmac
+import json
+from collections.abc import AsyncGenerator
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from app.core.config import get_settings
+from app.db.models import Contributor, PRReview, Repository, SyncJob
+from app.db.seed import seed_demo_repositories_if_empty
+from app.db.session import Base, get_db
+from app.github.client import GitHubAPIError
+from app.main import app
+from app.worker import sync_service
+
+
+class _MockGitHubClient:
+    """Deterministic async mock replacing GitHubClient in sync worker tests."""
+
+    def __init__(self, access_token: str | None = None) -> None:
+        self.access_token = access_token
+
+    async def __aenter__(self) -> "_MockGitHubClient":
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+    async def fetch_repo_bundle(self, owner: str, name: str) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        return {
+            "repo": {
+                "id": 777001,
+                "name": name,
+                "full_name": f"{owner}/{name}",
+                "owner": {"login": owner},
+                "html_url": f"https://github.com/{owner}/{name}",
+                "description": "Mocked OSS repo for worker pipeline test",
+                "default_branch": "main",
+                "license": {"spdx_id": "MIT"},
+                "topics": ["python", "testing"],
+                "stargazers_count": 1200,
+                "forks_count": 150,
+                "open_issues_count": 18,
+                "subscribers_count": 40,
+                "language": "Python",
+            },
+            "languages": {"Python": 85000, "TypeScript": 15000},
+            "latest_release": {
+                "tag_name": "v1.2.0",
+                "published_at": (now - timedelta(days=7)).isoformat(),
+            },
+            "commit_activity": [
+                {"week": int((now - timedelta(days=(11 - i) * 7)).timestamp()), "total": 10}
+                for i in range(12)
+            ],
+            "contributors": [
+                {"id": 101, "login": "core-maintainer", "avatar_url": "https://ex/1", "contributions": 45},
+                {"id": 102, "login": "dependabot[bot]", "avatar_url": "https://ex/bot", "contributions": 20},
+            ],
+        }
+
+    async def fetch_pull_requests(
+        self, owner: str, name: str, since_dt: datetime, max_items: int = 300
+    ) -> list[dict[str, Any]]:
+        now = datetime.now(timezone.utc)
+        return [
+            {
+                "number": 11,
+                "title": "feat: Community improvement",
+                "url": f"https://github.com/{owner}/{name}/pull/11",
+                "state": "MERGED",
+                "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
+                "additions": 40,
+                "deletions": 10,
+                "changedFiles": 2,
+                "createdAt": (now - timedelta(days=5)).isoformat(),
+                "mergedAt": (now - timedelta(days=4)).isoformat(),
+                "closedAt": (now - timedelta(days=4)).isoformat(),
+                "author": {"login": "oss-newcomer", "avatarUrl": "https://ex/new"},
+                "reviews": {
+                    "nodes": [
+                        {
+                            "state": "APPROVED",
+                            "submittedAt": (now - timedelta(days=4, hours=18)).isoformat(),
+                            "author": {"login": "core-maintainer", "avatarUrl": "https://ex/1"},
+                        }
+                    ]
+                },
+                "comments": {"nodes": []},
+            },
+            {
+                "number": 12,
+                "title": "chore(deps): bump pytest",
+                "url": f"https://github.com/{owner}/{name}/pull/12",
+                "state": "MERGED",
+                "authorAssociation": "CONTRIBUTOR",
+                "additions": 2,
+                "deletions": 2,
+                "changedFiles": 1,
+                "createdAt": (now - timedelta(days=3)).isoformat(),
+                "mergedAt": (now - timedelta(days=3)).isoformat(),
+                "closedAt": (now - timedelta(days=3)).isoformat(),
+                "author": {"login": "dependabot[bot]", "avatarUrl": "https://ex/bot"},
+                "reviews": {"nodes": []},
+                "comments": {"nodes": []},
+            },
+        ]
+
+    async def fetch_issues(
+        self, owner: str, name: str, since_dt: datetime, max_items: int = 250
+    ) -> list[dict[str, Any]]:
+        now = datetime.now(timezone.utc)
+        return [
+            {
+                "number": 5,
+                "title": "Add CLI flag documentation",
+                "url": f"https://github.com/{owner}/{name}/issues/5",
+                "state": "OPEN",
+                "createdAt": (now - timedelta(days=6)).isoformat(),
+                "closedAt": None,
+                "author": {"login": "oss-newcomer", "avatarUrl": "https://ex/new"},
+                "labels": {"nodes": [{"name": "good first issue"}]},
+                "comments": {
+                    "totalCount": 1,
+                    "nodes": [
+                        {
+                            "createdAt": (now - timedelta(days=5, hours=20)).isoformat(),
+                            "author": {"login": "core-maintainer"},
+                        }
+                    ],
+                },
+            }
+        ]
+
+
+class _FailingGitHubClient(_MockGitHubClient):
+    async def fetch_repo_bundle(self, owner: str, name: str) -> dict[str, Any]:
+        raise GitHubAPIError("Repository not found on GitHub.", status_code=404)
+
+
+async def test_sync_worker_full_pipeline_and_bot_filtering() -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_maker = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    async with session_maker() as session:
+        job = SyncJob(repo_full_name="demo-org/mock-repo", status="queued", stage="Queued")
+        session.add(job)
+        await session.commit()
+        await session.refresh(job)
+        job_id = job.id
+
+    with (
+        patch.object(sync_service, "AsyncSessionLocal", session_maker),
+        patch.object(sync_service, "GitHubClient", _MockGitHubClient),
+    ):
+        await sync_service.run_repository_sync(job_id, override_token="test-token")
+
+    async with session_maker() as session:
+        finished_job = await session.get(SyncJob, job_id)
+        assert finished_job is not None
+        assert finished_job.status == "completed"
+        assert finished_job.progress_pct == 100
+
+        repo_res = await session.execute(
+            select(Repository).where(Repository.full_name == "demo-org/mock-repo")
+        )
+        repo = repo_res.scalar_one()
+        assert repo.health_score > 0
+        # Bot PR #12 must be excluded from external_prs_total (only PR #11 counts)
+        assert repo.oss_metrics_json["external_prs_total"] == 1
+        assert repo.oss_metrics_json["starter_issues_open"] == 1
+        assert repo.ai_summary is not None
+
+        bot_res = await session.execute(
+            select(Contributor).where(Contributor.login == "dependabot[bot]")
+        )
+        assert bot_res.scalar_one().is_bot is True
+
+        reviews_res = await session.execute(select(PRReview))
+        assert len(reviews_res.scalars().all()) == 1
+
+    await engine.dispose()
+
+
+async def test_sync_worker_records_github_error() -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_maker = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    async with session_maker() as session:
+        job = SyncJob(repo_full_name="missing/repo", status="queued", stage="Queued")
+        session.add(job)
+        await session.commit()
+        await session.refresh(job)
+        job_id = job.id
+
+    with (
+        patch.object(sync_service, "AsyncSessionLocal", session_maker),
+        patch.object(sync_service, "GitHubClient", _FailingGitHubClient),
+    ):
+        await sync_service.run_repository_sync(job_id)
+
+    async with session_maker() as session:
+        failed_job = await session.get(SyncJob, job_id)
+        assert failed_job is not None
+        assert failed_job.status == "failed"
+        assert "Repository not found" in (failed_job.error_message or "")
+
+    await engine.dispose()
+
+
+@pytest.fixture
+async def webhook_client() -> AsyncGenerator[AsyncClient, None]:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_maker = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    async with session_maker() as seed_session:
+        await seed_demo_repositories_if_empty(seed_session)
+
+    async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+        async with session_maker() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+
+    app.dependency_overrides.clear()
+    await engine.dispose()
+
+
+async def test_capabilities_and_signed_webhook(webhook_client: AsyncClient) -> None:
+    cap_resp = await webhook_client.get("/api/system/capabilities")
+    assert cap_resp.status_code == 200
+    caps = cap_resp.json()
+    assert "database_backend" in caps
+    assert "worker_mode" in caps
+
+    settings = get_settings()
+    old_secret = settings.github_webhook_secret
+    settings.github_webhook_secret = "super-secret-webhook-key"
+    try:
+        payload = json.dumps({"repository": {"full_name": "fastapi/fastapi"}}).encode("utf-8")
+        bad_resp = await webhook_client.post(
+            "/api/webhooks/github",
+            content=payload,
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-Hub-Signature-256": "sha256=deadbeef",
+            },
+        )
+        assert bad_resp.status_code == 401
+
+        sig = "sha256=" + hmac.new(b"super-secret-webhook-key", payload, hashlib.sha256).hexdigest()
+        with patch("app.api.repos.enqueue_sync_job") as mock_enqueue:
+            good_resp = await webhook_client.post(
+                "/api/webhooks/github",
+                content=payload,
+                headers={
+                    "X-GitHub-Event": "pull_request",
+                    "X-Hub-Signature-256": sig,
+                },
+            )
+        assert good_resp.status_code == 200
+        body = good_resp.json()
+        assert body["accepted"] is True
+        assert body["full_name"] == "fastapi/fastapi"
+        mock_enqueue.assert_called_once()
+    finally:
+        settings.github_webhook_secret = old_secret

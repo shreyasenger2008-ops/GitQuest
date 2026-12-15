@@ -1,11 +1,13 @@
 """Repository analysis, OSS quest board, collaboration network, and comparison routes."""
 
+import hashlib
+import hmac
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,6 +40,7 @@ class AnalyzeRepoRequest(BaseModel):
 
     repo: str
     force: bool = False
+    github_token: str | None = None
 
 
 def parse_repo_slug(raw: str) -> str:
@@ -133,6 +136,24 @@ async def analyze_repository(
                 "full_name": existing.full_name,
             }
 
+    active_res = await db.execute(
+        select(SyncJob)
+        .where(
+            SyncJob.repo_full_name.ilike(full_name),
+            SyncJob.status.in_(["queued", "running"]),
+        )
+        .order_by(desc(SyncJob.id))
+        .limit(1)
+    )
+    active_job = active_res.scalar_one_or_none()
+    if active_job:
+        return {
+            "cached": False,
+            "job_id": active_job.id,
+            "status": active_job.status,
+            "full_name": active_job.repo_full_name,
+        }
+
     job = SyncJob(
         repository_id=existing.id if existing else None,
         repo_full_name=full_name,
@@ -145,7 +166,7 @@ async def analyze_repository(
     await db.commit()
     await db.refresh(job)
 
-    await enqueue_sync_job(job.id)
+    await enqueue_sync_job(job.id, override_token=payload.github_token)
     return {
         "cached": False,
         "job_id": job.id,
@@ -464,3 +485,78 @@ async def compare_repositories(
             }
         )
     return {"repositories": items}
+
+
+@router.get("/system/capabilities")
+async def get_system_capabilities() -> dict[str, Any]:
+    """Report active database, queue, auth, webhook, and AI capabilities."""
+    settings = get_settings()
+    db_backend = "sqlite" if settings.database_url.startswith("sqlite") else "postgresql"
+    ai_provider = (
+        "gemini"
+        if settings.gemini_api_key
+        else ("openai" if settings.openai_api_key else "deterministic")
+    )
+    return {
+        "database_backend": db_backend,
+        "worker_mode": "arq_redis" if settings.use_arq_worker else "in_process_asyncio",
+        "oauth_configured": bool(settings.github_client_id and settings.github_client_secret),
+        "fallback_token_configured": bool(settings.github_fallback_token),
+        "webhook_configured": bool(settings.github_webhook_secret),
+        "ai_provider": ai_provider,
+    }
+
+
+@router.post("/webhooks/github")
+async def github_webhook(
+    request: Request,
+    x_github_event: str = Header(default="ping"),
+    x_hub_signature_256: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Verify GitHub webhook signature and queue refresh sync for tracked repositories."""
+    settings = get_settings()
+    raw_body = await request.body()
+
+    if settings.github_webhook_secret:
+        if not x_hub_signature_256 or not x_hub_signature_256.startswith("sha256="):
+            raise HTTPException(status_code=401, detail="Missing webhook signature.")
+        expected = (
+            "sha256="
+            + hmac.new(
+                settings.github_webhook_secret.encode("utf-8"),
+                raw_body,
+                hashlib.sha256,
+            ).hexdigest()
+        )
+        if not hmac.compare_digest(expected, x_hub_signature_256):
+            raise HTTPException(status_code=401, detail="Invalid webhook signature.")
+
+    if x_github_event == "ping":
+        return {"accepted": True, "event": "ping"}
+
+    if x_github_event not in {"push", "pull_request", "pull_request_review", "issues", "release"}:
+        return {"accepted": False, "reason": f"Ignored event: {x_github_event}"}
+
+    payload = await request.json()
+    full_name = (payload.get("repository") or {}).get("full_name")
+    if not full_name:
+        raise HTTPException(status_code=422, detail="Missing repository.full_name in payload.")
+
+    res = await db.execute(select(Repository).where(Repository.full_name.ilike(full_name)))
+    tracked = res.scalar_one_or_none()
+    if not tracked:
+        return {"accepted": False, "reason": f"Repository {full_name} is not currently tracked."}
+
+    job = SyncJob(
+        repository_id=tracked.id,
+        repo_full_name=tracked.full_name,
+        status="queued",
+        stage=f"Triggered by GitHub {x_github_event} webhook",
+        progress_pct=5,
+    )
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+    await enqueue_sync_job(job.id)
+    return {"accepted": True, "job_id": job.id, "full_name": tracked.full_name}

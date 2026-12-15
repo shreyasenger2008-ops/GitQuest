@@ -3,7 +3,8 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { GitBranch, HelpCircle, LogOut, Search } from "lucide-react";
 
-import { api, setStoredToken } from "../api/client";
+import { api, getSessionPat, setStoredToken } from "../api/client";
+import { CapabilitiesModal } from "./CapabilitiesModal";
 import { SiteGuideTour, TOUR_STORAGE_KEY } from "./SiteGuideTour";
 
 function GitQuestMark() {
@@ -21,15 +22,23 @@ function GitQuestMark() {
 export function Shell({ children }: { children: ReactNode }) {
   const [quickRepo, setQuickRepo] = useState("");
   const [tourOpen, setTourOpen] = useState(false);
+  const [tourRunKey, setTourRunKey] = useState(0);
+  const [capsOpen, setCapsOpen] = useState(false);
+  const [hasSessionPat, setHasSessionPat] = useState(() => Boolean(getSessionPat()));
   const navigate = useNavigate();
   const location = useLocation();
 
   useEffect(() => {
     if (localStorage.getItem(TOUR_STORAGE_KEY) !== "1") {
-      const timer = window.setTimeout(() => setTourOpen(true), 500);
+      const timer = window.setTimeout(() => setTourOpen(true), 600);
       return () => window.clearTimeout(timer);
     }
   }, []);
+
+  const handleOpenTour = () => {
+    setTourRunKey((k) => k + 1);
+    setTourOpen(true);
+  };
 
   const handleCloseTour = () => {
     localStorage.setItem(TOUR_STORAGE_KEY, "1");
@@ -101,7 +110,7 @@ export function Shell({ children }: { children: ReactNode }) {
               </Link>
               <button
                 type="button"
-                onClick={() => setTourOpen(true)}
+                onClick={handleOpenTour}
                 className="inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900"
               >
                 <HelpCircle className="h-3.5 w-3.5" />
@@ -153,12 +162,18 @@ export function Shell({ children }: { children: ReactNode }) {
                   Sign in with GitHub
                 </a>
               ) : (
-                <span
-                  title="Set GITHUB_CLIENT_ID & GITHUB_CLIENT_SECRET in .env to enable OAuth login"
-                  className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[11px] text-slate-500"
+                <button
+                  type="button"
+                  onClick={() => setCapsOpen(true)}
+                  title="View backend capabilities or add a session GitHub PAT"
+                  className={`whitespace-nowrap rounded-md border px-2.5 py-1 font-mono text-[11px] transition-colors ${
+                    hasSessionPat
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                      : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                  }`}
                 >
-                  Public Mode
-                </span>
+                  {hasSessionPat ? "GraphQL PAT Active" : "Public Mode"}
+                </button>
               )}
             </div>
           </div>
@@ -166,7 +181,12 @@ export function Shell({ children }: { children: ReactNode }) {
 
         <main className="px-5 py-6 sm:px-7">{children}</main>
       </div>
-      <SiteGuideTour open={tourOpen} onClose={handleCloseTour} />
+      <CapabilitiesModal
+        open={capsOpen}
+        onClose={() => setCapsOpen(false)}
+        onPatChange={() => setHasSessionPat(Boolean(getSessionPat()))}
+      />
+      <SiteGuideTour key={tourRunKey} open={tourOpen} onClose={handleCloseTour} />
     </div>
   );
 }

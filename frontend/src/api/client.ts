@@ -166,7 +166,17 @@ export interface AuthState {
   } | null;
 }
 
+export interface SystemCapabilities {
+  database_backend: "sqlite" | "postgresql";
+  worker_mode: "in_process_asyncio" | "arq_redis";
+  oauth_configured: boolean;
+  fallback_token_configured: boolean;
+  webhook_configured: boolean;
+  ai_provider: "gemini" | "openai" | "deterministic";
+}
+
 const TOKEN_STORAGE_KEY = "gitquest_session_token";
+const SESSION_PAT_KEY = "gitquest_session_pat";
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_STORAGE_KEY);
@@ -177,6 +187,19 @@ export function setStoredToken(token: string | null): void {
     localStorage.setItem(TOKEN_STORAGE_KEY, token);
   } else {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
+  }
+}
+
+export function getSessionPat(): string | null {
+  return sessionStorage.getItem(SESSION_PAT_KEY);
+}
+
+export function setSessionPat(pat: string | null): void {
+  const cleaned = pat?.trim();
+  if (cleaned) {
+    sessionStorage.setItem(SESSION_PAT_KEY, cleaned);
+  } else {
+    sessionStorage.removeItem(SESSION_PAT_KEY);
   }
 }
 
@@ -216,9 +239,14 @@ export const api = {
       "/api/repos/analyze",
       {
         method: "POST",
-        body: JSON.stringify({ repo, force }),
+        body: JSON.stringify({
+          repo,
+          force,
+          github_token: getSessionPat() || undefined,
+        }),
       }
     ),
+  getCapabilities: () => apiFetch<SystemCapabilities>("/api/system/capabilities"),
   getJob: (jobId: number) => apiFetch<SyncJobStatus>(`/api/jobs/${jobId}`),
   getOverview: (owner: string, name: string) =>
     apiFetch<RepoOverviewResponse>(`/api/repos/${owner}/${name}/overview`),

@@ -53,6 +53,13 @@ export function ExplorePage() {
   }, [searchParams]);
 
   useEffect(() => {
+    if (jobQuery.isError) {
+      setAnalyzeError(
+        jobQuery.error instanceof Error ? jobQuery.error.message : "Failed to poll sync status."
+      );
+      setActiveJobId(null);
+      return;
+    }
     const job = jobQuery.data;
     if (!job) return;
     if (job.status === "completed") {
@@ -64,7 +71,7 @@ export function ExplorePage() {
       setAnalyzeError(job.error_message || "Repository analysis failed.");
       setActiveJobId(null);
     }
-  }, [jobQuery.data, navigate, queryClient]);
+  }, [jobQuery.data, jobQuery.isError, jobQuery.error, navigate, queryClient]);
 
   async function startAnalysis(target: string) {
     setAnalyzeError(null);

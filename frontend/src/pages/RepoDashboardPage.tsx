@@ -74,6 +74,19 @@ export function RepoDashboardPage() {
   });
 
   useEffect(() => {
+    setActiveTab("overview");
+    setSyncJobId(null);
+    setSyncError(null);
+  }, [owner, name]);
+
+  useEffect(() => {
+    if (jobQuery.isError) {
+      setSyncError(
+        jobQuery.error instanceof Error ? jobQuery.error.message : "Failed to poll re-sync status."
+      );
+      setSyncJobId(null);
+      return;
+    }
     const job = jobQuery.data;
     if (!job) return;
     if (job.status === "completed") {
@@ -85,7 +98,7 @@ export function RepoDashboardPage() {
       setSyncError(job.error_message || "Re-sync failed.");
       setSyncJobId(null);
     }
-  }, [jobQuery.data, name, owner, queryClient]);
+  }, [jobQuery.data, jobQuery.isError, jobQuery.error, name, owner, queryClient]);
 
   const handleForceResync = async () => {
     setSyncError(null);

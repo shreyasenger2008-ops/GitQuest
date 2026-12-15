@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     github_client_secret: str = ""
     github_redirect_uri: str = "http://localhost:8000/api/auth/github/callback"
     github_fallback_token: str = ""
+    github_webhook_secret: str = ""
 
     gemini_api_key: str = ""
     openai_api_key: str = ""
