@@ -1,0 +1,466 @@
+"""Repository analysis, OSS quest board, collaboration network, and comparison routes."""
+
+import re
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_optional_user
+from app.core.config import get_settings
+from app.db.models import (
+    Contributor,
+    Issue,
+    PRReview,
+    PullRequest,
+    RepoContributor,
+    Repository,
+    SyncJob,
+    User,
+    WeeklyActivityRollup,
+)
+from app.db.session import get_db
+from app.worker.main import enqueue_sync_job
+
+router = APIRouter(prefix="/api", tags=["repositories"])
+
+REPO_PATTERN = re.compile(
+    r"^(?:https?://github\.com/)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git|/.*)?$"
+)
+
+
+class AnalyzeRepoRequest(BaseModel):
+    """Payload requesting analysis of a public GitHub repository."""
+
+    repo: str
+    force: bool = False
+
+
+def parse_repo_slug(raw: str) -> str:
+    """Normalize a GitHub URL or `owner/repo` string into canonical `owner/name`."""
+    cleaned = raw.strip().strip("/")
+    match = REPO_PATTERN.match(cleaned)
+    if not match:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid repository format. Use 'owner/repo' or a GitHub repository URL.",
+        )
+    owner, name = match.group(1), match.group(2)
+    return f"{owner}/{name}"
+
+
+async def _get_repo_or_404(db: AsyncSession, owner: str, name: str) -> Repository:
+    res = await db.execute(
+        select(Repository).where(Repository.full_name.ilike(f"{owner}/{name}"))
+    )
+    repo = res.scalar_one_or_none()
+    if not repo:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Repository '{owner}/{name}' has not been analyzed yet.",
+        )
+    return repo
+
+
+def _serialize_repo_card(repo: Repository) -> dict[str, Any]:
+    return {
+        "id": repo.id,
+        "owner": repo.owner,
+        "name": repo.name,
+        "full_name": repo.full_name,
+        "description": repo.description,
+        "html_url": repo.html_url,
+        "primary_language": repo.primary_language,
+        "stars": repo.stars,
+        "forks": repo.forks,
+        "open_issues_count": repo.open_issues_count,
+        "health_score": repo.health_score,
+        "activity_status": repo.activity_status,
+        "bus_factor": repo.bus_factor,
+        "oss_metrics": repo.oss_metrics_json,
+        "last_synced_at": repo.last_synced_at.isoformat() if repo.last_synced_at else None,
+    }
+
+
+@router.get("/repos")
+async def list_repositories(
+    q: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """List analyzed/cached repositories for the Explore gallery and compare picker."""
+    stmt = select(Repository).order_by(desc(Repository.health_score), desc(Repository.stars))
+    res = await db.execute(stmt)
+    repos = res.scalars().all()
+    if q:
+        needle = q.strip().lower()
+        repos = [
+            r
+            for r in repos
+            if needle in r.full_name.lower() or (r.description and needle in r.description.lower())
+        ]
+    if status:
+        repos = [r for r in repos if r.activity_status.lower() == status.lower()]
+    return {"repositories": [_serialize_repo_card(r) for r in repos]}
+
+
+@router.post("/repos/analyze")
+async def analyze_repository(
+    payload: AnalyzeRepoRequest,
+    user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Trigger async analysis for a repository, or return cached snapshot if fresh."""
+    full_name = parse_repo_slug(payload.repo)
+    settings = get_settings()
+
+    res = await db.execute(select(Repository).where(Repository.full_name.ilike(full_name)))
+    existing = res.scalar_one_or_none()
+
+    if existing and existing.last_synced_at and not payload.force:
+        synced_at = existing.last_synced_at
+        if synced_at.tzinfo is None:
+            synced_at = synced_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - synced_at < timedelta(hours=settings.repo_cache_ttl_hours):
+            return {
+                "cached": True,
+                "job_id": None,
+                "status": "completed",
+                "full_name": existing.full_name,
+            }
+
+    job = SyncJob(
+        repository_id=existing.id if existing else None,
+        repo_full_name=full_name,
+        requested_by_user_id=user.id if user else None,
+        status="queued",
+        stage="Queued for analysis",
+        progress_pct=5,
+    )
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+
+    await enqueue_sync_job(job.id)
+    return {
+        "cached": False,
+        "job_id": job.id,
+        "status": job.status,
+        "full_name": full_name,
+    }
+
+
+@router.get("/jobs/{job_id}")
+async def get_sync_job(job_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """Return current progress and status of an async repository sync job."""
+    job = await db.get(SyncJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Sync job not found.")
+    repo_full_name = job.repo_full_name
+    if job.repository_id:
+        repo = await db.get(Repository, job.repository_id)
+        if repo:
+            repo_full_name = repo.full_name
+    return {
+        "job_id": job.id,
+        "repo_full_name": repo_full_name,
+        "status": job.status,
+        "stage": job.stage,
+        "progress_pct": job.progress_pct,
+        "error_message": job.error_message,
+        "started_at": job.started_at.isoformat() if job.started_at else None,
+        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+    }
+
+
+@router.get("/repos/{owner}/{name}/overview")
+async def get_repo_overview(
+    owner: str,
+    name: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return health breakdown, language distribution, weekly rollups, and AI brief."""
+    repo = await _get_repo_or_404(db, owner, name)
+
+    rollup_res = await db.execute(
+        select(WeeklyActivityRollup)
+        .where(WeeklyActivityRollup.repository_id == repo.id)
+        .order_by(WeeklyActivityRollup.week_start)
+    )
+    rollups = rollup_res.scalars().all()
+
+    total_bytes = sum(repo.languages_json.values()) or 1
+    languages = [
+        {
+            "name": lang,
+            "bytes": b_count,
+            "pct": round((b_count / total_bytes) * 100, 1),
+        }
+        for lang, b_count in sorted(
+            repo.languages_json.items(), key=lambda kv: kv[1], reverse=True
+        )[:8]
+    ]
+
+    anomalies = [
+        {"week_start": r.week_start.isoformat(), "reason": r.anomaly_reason}
+        for r in rollups
+        if r.is_anomaly and r.anomaly_reason
+    ]
+
+    return {
+        "repository": {
+            **_serialize_repo_card(repo),
+            "license_name": repo.license_name,
+            "topics": repo.topics_json,
+            "default_branch": repo.default_branch,
+            "latest_release_tag": repo.latest_release_tag,
+            "latest_release_at": (
+                repo.latest_release_at.isoformat() if repo.latest_release_at else None
+            ),
+            "ai_summary": repo.ai_summary,
+        },
+        "health_breakdown": repo.health_breakdown_json,
+        "languages": languages,
+        "weekly_rollups": [
+            {
+                "week_start": r.week_start.isoformat(),
+                "commits": r.commits_count,
+                "prs_opened": r.prs_opened,
+                "prs_merged": r.prs_merged,
+                "external_prs_opened": r.external_prs_opened,
+                "external_prs_merged": r.external_prs_merged,
+                "issues_opened": r.issues_opened,
+                "issues_closed": r.issues_closed,
+                "active_contributors": r.active_contributors,
+                "is_anomaly": r.is_anomaly,
+                "anomaly_reason": r.anomaly_reason,
+            }
+            for r in rollups
+        ],
+        "anomalies": anomalies,
+    }
+
+
+@router.get("/repos/{owner}/{name}/quests")
+async def get_repo_quests(
+    owner: str,
+    name: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return OSS contributor readiness metrics and ranked starter issues."""
+    repo = await _get_repo_or_404(db, owner, name)
+
+    issue_res = await db.execute(
+        select(Issue)
+        .where(Issue.repository_id == repo.id, Issue.state == "open")
+        .order_by(desc(Issue.is_starter_friendly), desc(Issue.created_at))
+        .limit(30)
+    )
+    open_issues = issue_res.scalars().all()
+
+    starter_issues = [
+        {
+            "number": iss.github_number,
+            "title": iss.title,
+            "html_url": iss.html_url,
+            "labels": iss.labels_json,
+            "comments_count": iss.comments_count,
+            "is_starter_friendly": iss.is_starter_friendly,
+            "created_at": iss.created_at.isoformat(),
+        }
+        for iss in open_issues
+        if iss.is_starter_friendly
+    ]
+    other_open_issues = [
+        {
+            "number": iss.github_number,
+            "title": iss.title,
+            "html_url": iss.html_url,
+            "labels": iss.labels_json,
+            "comments_count": iss.comments_count,
+            "is_starter_friendly": False,
+            "created_at": iss.created_at.isoformat(),
+        }
+        for iss in open_issues
+        if not iss.is_starter_friendly
+    ][:12]
+
+    pr_res = await db.execute(
+        select(PullRequest)
+        .where(PullRequest.repository_id == repo.id, PullRequest.is_external.is_(True))
+        .order_by(desc(PullRequest.created_at))
+        .limit(12)
+    )
+    recent_external_prs = [
+        {
+            "number": pr.github_number,
+            "title": pr.title,
+            "html_url": pr.html_url,
+            "state": pr.state,
+            "created_at": pr.created_at.isoformat(),
+            "merged_at": pr.merged_at.isoformat() if pr.merged_at else None,
+            "response_hours": (
+                round((pr.first_response_at - pr.created_at).total_seconds() / 3600.0, 1)
+                if pr.first_response_at
+                else None
+            ),
+        }
+        for pr in pr_res.scalars().all()
+    ]
+
+    return {
+        "full_name": repo.full_name,
+        "activity_status": repo.activity_status,
+        "oss_metrics": repo.oss_metrics_json,
+        "ai_summary": repo.ai_summary,
+        "starter_issues": starter_issues,
+        "other_open_issues": other_open_issues,
+        "recent_external_prs": recent_external_prs,
+    }
+
+
+@router.get("/repos/{owner}/{name}/network")
+async def get_repo_network(
+    owner: str,
+    name: str,
+    include_bots: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return PR author-reviewer collaboration graph, top contributors, and heatmap data."""
+    repo = await _get_repo_or_404(db, owner, name)
+
+    rc_res = await db.execute(
+        select(RepoContributor, Contributor)
+        .join(Contributor, RepoContributor.contributor_id == Contributor.id)
+        .where(RepoContributor.repository_id == repo.id)
+    )
+    rows = rc_res.all()
+
+    contrib_map: dict[int, dict[str, Any]] = {}
+    top_contributors: list[dict[str, Any]] = []
+
+    for rc, c in rows:
+        if not include_bots and c.is_bot:
+            continue
+        item = {
+            "id": c.login,
+            "login": c.login,
+            "avatar_url": c.avatar_url,
+            "role": rc.role,
+            "is_bot": c.is_bot,
+            "commits_count": rc.commits_count,
+            "prs_opened": rc.prs_opened,
+            "prs_merged": rc.prs_merged,
+            "reviews_given": rc.reviews_given,
+            "activity_weight": rc.prs_merged * 3 + rc.reviews_given * 2 + min(rc.commits_count, 50),
+        }
+        contrib_map[c.id] = item
+        top_contributors.append(item)
+
+    top_contributors.sort(key=lambda x: x["activity_weight"], reverse=True)
+
+    # Build author <-> reviewer edges from PRReviews
+    rev_res = await db.execute(
+        select(PullRequest.author_id, PRReview.reviewer_id)
+        .join(PRReview, PRReview.pull_request_id == PullRequest.id)
+        .where(PullRequest.repository_id == repo.id)
+    )
+    edge_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for author_id, reviewer_id in rev_res.all():
+        if not author_id or not reviewer_id or author_id == reviewer_id:
+            continue
+        author = contrib_map.get(author_id)
+        reviewer = contrib_map.get(reviewer_id)
+        if not author or not reviewer:
+            continue
+        edge_counts[(reviewer["login"], author["login"])] += 1
+
+    connected_logins: set[str] = set()
+    links = []
+    for (src, tgt), weight in sorted(edge_counts.items(), key=lambda kv: kv[1], reverse=True)[:60]:
+        connected_logins.add(src)
+        connected_logins.add(tgt)
+        links.append({"source": src, "target": tgt, "weight": weight})
+
+    # Include top contributors even if no edges exist yet
+    for tc in top_contributors[:18]:
+        connected_logins.add(tc["login"])
+
+    nodes = [
+        {
+            "id": tc["login"],
+            "role": tc["role"],
+            "avatar_url": tc["avatar_url"],
+            "weight": max(tc["activity_weight"], 1),
+            "reviews_given": tc["reviews_given"],
+            "prs_merged": tc["prs_merged"],
+        }
+        for tc in top_contributors
+        if tc["login"] in connected_logins
+    ][:30]
+
+    total_reviews = sum(c["reviews_given"] for c in top_contributors) or 1
+    top_reviewer = max(top_contributors, key=lambda x: x["reviews_given"], default=None)
+    bottleneck_note = None
+    if top_reviewer and top_reviewer["reviews_given"] > 0:
+        share = round((top_reviewer["reviews_given"] / total_reviews) * 100, 1)
+        if share >= 45:
+            bottleneck_note = (
+                f"@{top_reviewer['login']} handles {share}% of all PR reviews ({top_reviewer['reviews_given']} reviews)."
+            )
+
+    rollup_res = await db.execute(
+        select(WeeklyActivityRollup)
+        .where(WeeklyActivityRollup.repository_id == repo.id)
+        .order_by(WeeklyActivityRollup.week_start)
+    )
+    heatmap = [
+        {
+            "week_start": r.week_start.isoformat(),
+            "intensity": r.commits_count + r.prs_merged * 2 + r.issues_closed,
+            "commits": r.commits_count,
+            "prs_merged": r.prs_merged,
+        }
+        for r in rollup_res.scalars().all()
+    ]
+
+    return {
+        "full_name": repo.full_name,
+        "bus_factor": repo.bus_factor,
+        "bottleneck_note": bottleneck_note,
+        "nodes": nodes,
+        "links": links,
+        "top_contributors": top_contributors[:15],
+        "heatmap": heatmap,
+    }
+
+
+@router.get("/compare")
+async def compare_repositories(
+    repos: str = Query(..., description="Comma-separated list of owner/name slugs"),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Compare up to 4 analyzed repositories side-by-side."""
+    slugs = [parse_repo_slug(item) for item in repos.split(",") if item.strip()]
+    if not slugs or len(slugs) > 4:
+        raise HTTPException(
+            status_code=422, detail="Provide between 1 and 4 comma-separated repositories."
+        )
+
+    items: list[dict[str, Any]] = []
+    for slug in slugs:
+        owner, name = slug.split("/", 1)
+        repo = await _get_repo_or_404(db, owner, name)
+        items.append(
+            {
+                **_serialize_repo_card(repo),
+                "health_breakdown": repo.health_breakdown_json,
+                "latest_release_tag": repo.latest_release_tag,
+                "ai_summary": repo.ai_summary,
+            }
+        )
+    return {"repositories": items}

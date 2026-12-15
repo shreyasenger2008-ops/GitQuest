@@ -1,0 +1,387 @@
+"""Async GitHub REST and GraphQL client with rate-limit awareness."""
+
+import asyncio
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+
+from app.core.config import get_settings
+
+GITHUB_REST_BASE = "https://api.github.com"
+GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
+
+PULL_REQUESTS_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(
+      first: 50,
+      after: $cursor,
+      orderBy: {field: CREATED_AT, direction: DESC}
+    ) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        number
+        title
+        url
+        state
+        authorAssociation
+        additions
+        deletions
+        changedFiles
+        createdAt
+        mergedAt
+        closedAt
+        author {
+          login
+          avatarUrl
+        }
+        reviews(first: 20) {
+          nodes {
+            state
+            submittedAt
+            author {
+              login
+              avatarUrl
+            }
+          }
+        }
+        comments(first: 5) {
+          nodes {
+            createdAt
+            author {
+              login
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+ISSUES_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    issues(
+      first: 50,
+      after: $cursor,
+      orderBy: {field: CREATED_AT, direction: DESC}
+    ) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        number
+        title
+        url
+        state
+        createdAt
+        closedAt
+        author {
+          login
+          avatarUrl
+        }
+        labels(first: 10) {
+          nodes {
+            name
+          }
+        }
+        comments(first: 3) {
+          totalCount
+          nodes {
+            createdAt
+            author {
+              login
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+class GitHubAPIError(Exception):
+    """Raised when GitHub API returns a handled error."""
+
+    def __init__(self, message: str, status_code: int = 500) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def parse_gh_datetime(value: str | None) -> datetime | None:
+    """Parse an ISO-8601 GitHub timestamp string into UTC datetime."""
+    if not value:
+        return None
+    normalized = value.replace("Z", "+00:00")
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+class GitHubClient:
+    """Thin async wrapper around GitHub REST v3 and GraphQL v4 APIs."""
+
+    def __init__(self, access_token: str | None = None) -> None:
+        settings = get_settings()
+        self.token = access_token or settings.github_fallback_token or None
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "GitQuest-OSS-Intelligence/0.1",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        self._client = httpx.AsyncClient(headers=headers, timeout=25.0)
+
+    async def __aenter__(self) -> "GitHubClient":
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        await self._client.aclose()
+
+    def _raise_for_status(self, response: httpx.Response) -> None:
+        if response.status_code == 404:
+            raise GitHubAPIError("Repository not found on GitHub.", status_code=404)
+        if response.status_code in (403, 429):
+            remaining = response.headers.get("X-RateLimit-Remaining")
+            if remaining == "0" or response.status_code == 429:
+                raise GitHubAPIError(
+                    "GitHub API rate limit reached. Sign in with GitHub OAuth to continue with a 5,000 req/hr quota.",
+                    status_code=429,
+                )
+            raise GitHubAPIError(
+                f"GitHub API access denied ({response.status_code}).",
+                status_code=response.status_code,
+            )
+        if response.status_code == 401:
+            raise GitHubAPIError("GitHub token is invalid or expired.", status_code=401)
+        if response.status_code >= 400:
+            raise GitHubAPIError(
+                f"GitHub API error {response.status_code}: {response.text[:200]}",
+                status_code=response.status_code,
+            )
+
+    async def get_rest(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        """Perform a GET request against the GitHub REST API."""
+        resp = await self._client.get(f"{GITHUB_REST_BASE}{path}", params=params)
+        self._raise_for_status(resp)
+        return resp.json()
+
+    async def fetch_repo_bundle(self, owner: str, name: str) -> dict[str, Any]:
+        """Fetch repo metadata, languages, latest release, and weekly commit activity."""
+        repo = await self.get_rest(f"/repos/{owner}/{name}")
+        languages = await self.get_rest(f"/repos/{owner}/{name}/languages")
+
+        latest_release = None
+        try:
+            releases = await self.get_rest(
+                f"/repos/{owner}/{name}/releases", params={"per_page": 1}
+            )
+            if isinstance(releases, list) and releases:
+                latest_release = releases[0]
+        except GitHubAPIError:
+            latest_release = None
+
+        commit_activity: list[dict[str, Any]] = []
+        for attempt in range(3):
+            resp = await self._client.get(
+                f"{GITHUB_REST_BASE}/repos/{owner}/{name}/stats/commit_activity"
+            )
+            if resp.status_code == 202:
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            if resp.status_code == 200:
+                payload = resp.json()
+                if isinstance(payload, list):
+                    commit_activity = payload
+                break
+            break
+
+        contributors: list[dict[str, Any]] = []
+        try:
+            contrib_resp = await self.get_rest(
+                f"/repos/{owner}/{name}/contributors", params={"per_page": 50}
+            )
+            if isinstance(contrib_resp, list):
+                contributors = contrib_resp
+        except GitHubAPIError:
+            contributors = []
+
+        return {
+            "repo": repo,
+            "languages": languages if isinstance(languages, dict) else {},
+            "latest_release": latest_release,
+            "commit_activity": commit_activity,
+            "contributors": contributors,
+        }
+
+    async def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        """Execute a GraphQL query (requires an OAuth or PAT token)."""
+        if not self.token:
+            raise GitHubAPIError(
+                "GitHub GraphQL requires authentication. Using REST fallback.",
+                status_code=401,
+            )
+        resp = await self._client.post(
+            GITHUB_GRAPHQL_URL, json={"query": query, "variables": variables}
+        )
+        self._raise_for_status(resp)
+        body = resp.json()
+        if "errors" in body and body["errors"]:
+            msg = body["errors"][0].get("message", "GraphQL error")
+            raise GitHubAPIError(msg, status_code=400)
+        return body.get("data", {})
+
+    async def fetch_pull_requests(
+        self, owner: str, name: str, since_dt: datetime, max_items: int = 300
+    ) -> list[dict[str, Any]]:
+        """Fetch recent PRs within window via GraphQL, falling back to REST if unauthenticated."""
+        if self.token:
+            return await self._fetch_prs_graphql(owner, name, since_dt, max_items)
+        return await self._fetch_prs_rest_fallback(owner, name, since_dt, min(max_items, 100))
+
+    async def _fetch_prs_graphql(
+        self, owner: str, name: str, since_dt: datetime, max_items: int
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while len(results) < max_items:
+            data = await self.graphql(
+                PULL_REQUESTS_QUERY, {"owner": owner, "name": name, "cursor": cursor}
+            )
+            conn = (data.get("repository") or {}).get("pullRequests") or {}
+            nodes = conn.get("nodes") or []
+            if not nodes:
+                break
+            reached_cutoff = False
+            for node in nodes:
+                created_at = parse_gh_datetime(node.get("createdAt"))
+                if created_at and created_at < since_dt:
+                    reached_cutoff = True
+                    break
+                results.append(node)
+                if len(results) >= max_items:
+                    break
+            if reached_cutoff or not (conn.get("pageInfo") or {}).get("hasNextPage"):
+                break
+            cursor = conn["pageInfo"]["endCursor"]
+        return results
+
+    async def _fetch_prs_rest_fallback(
+        self, owner: str, name: str, since_dt: datetime, max_items: int
+    ) -> list[dict[str, Any]]:
+        """Lightweight REST fallback for unauthenticated public repo demos."""
+        raw_prs = await self.get_rest(
+            f"/repos/{owner}/{name}/pulls",
+            params={"state": "all", "sort": "created", "direction": "desc", "per_page": min(max_items, 100)},
+        )
+        normalized: list[dict[str, Any]] = []
+        for pr in raw_prs:
+            created = parse_gh_datetime(pr.get("created_at"))
+            if created and created < since_dt:
+                break
+            user = pr.get("user") or {}
+            normalized.append(
+                {
+                    "number": pr["number"],
+                    "title": pr["title"],
+                    "url": pr["html_url"],
+                    "state": "MERGED" if pr.get("merged_at") else pr["state"].upper(),
+                    "authorAssociation": pr.get("author_association", "NONE"),
+                    "additions": 0,
+                    "deletions": 0,
+                    "changedFiles": 0,
+                    "createdAt": pr.get("created_at"),
+                    "mergedAt": pr.get("merged_at"),
+                    "closedAt": pr.get("closed_at"),
+                    "author": {
+                        "login": user.get("login"),
+                        "avatarUrl": user.get("avatar_url"),
+                    }
+                    if user.get("login")
+                    else None,
+                    "reviews": {"nodes": []},
+                    "comments": {"nodes": []},
+                }
+            )
+        return normalized
+
+    async def fetch_issues(
+        self, owner: str, name: str, since_dt: datetime, max_items: int = 250
+    ) -> list[dict[str, Any]]:
+        """Fetch recent issues within window via GraphQL, falling back to REST."""
+        if self.token:
+            return await self._fetch_issues_graphql(owner, name, since_dt, max_items)
+        return await self._fetch_issues_rest_fallback(owner, name, since_dt, min(max_items, 100))
+
+    async def _fetch_issues_graphql(
+        self, owner: str, name: str, since_dt: datetime, max_items: int
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while len(results) < max_items:
+            data = await self.graphql(
+                ISSUES_QUERY, {"owner": owner, "name": name, "cursor": cursor}
+            )
+            conn = (data.get("repository") or {}).get("issues") or {}
+            nodes = conn.get("nodes") or []
+            if not nodes:
+                break
+            reached_cutoff = False
+            for node in nodes:
+                created_at = parse_gh_datetime(node.get("createdAt"))
+                if created_at and created_at < since_dt:
+                    reached_cutoff = True
+                    break
+                results.append(node)
+                if len(results) >= max_items:
+                    break
+            if reached_cutoff or not (conn.get("pageInfo") or {}).get("hasNextPage"):
+                break
+            cursor = conn["pageInfo"]["endCursor"]
+        return results
+
+    async def _fetch_issues_rest_fallback(
+        self, owner: str, name: str, since_dt: datetime, max_items: int
+    ) -> list[dict[str, Any]]:
+        raw_items = await self.get_rest(
+            f"/repos/{owner}/{name}/issues",
+            params={"state": "all", "sort": "created", "direction": "desc", "per_page": min(max_items, 100)},
+        )
+        normalized: list[dict[str, Any]] = []
+        for item in raw_items:
+            if "pull_request" in item:
+                continue
+            created = parse_gh_datetime(item.get("created_at"))
+            if created and created < since_dt:
+                break
+            user = item.get("user") or {}
+            normalized.append(
+                {
+                    "number": item["number"],
+                    "title": item["title"],
+                    "url": item["html_url"],
+                    "state": item["state"].upper(),
+                    "createdAt": item.get("created_at"),
+                    "closedAt": item.get("closed_at"),
+                    "author": {
+                        "login": user.get("login"),
+                        "avatarUrl": user.get("avatar_url"),
+                    }
+                    if user.get("login")
+                    else None,
+                    "labels": {
+                        "nodes": [{"name": lbl["name"]} for lbl in (item.get("labels") or [])]
+                    },
+                    "comments": {"totalCount": item.get("comments", 0), "nodes": []},
+                }
+            )
+        return normalized
