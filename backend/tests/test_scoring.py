@@ -1,25 +1,30 @@
-"""Unit tests for repository health scoring, bot filtering, bus factor, and anomaly detection."""
+"""Unit tests for repository health scoring, 4-state classification, confidence, and anomalies."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from app.analytics.scoring import (
     IssueRecord,
     PRRecord,
     build_weekly_rollups,
+    classify_issue_difficulty,
     compute_bus_factor,
     compute_health_assessment,
     is_bot_login,
     is_external_association,
+    is_first_time_association,
     is_starter_friendly_labels,
+    score_issue_opportunity,
 )
 
 
-def test_bot_and_external_classification() -> None:
+def test_bot_external_and_difficulty_classification() -> None:
     assert is_bot_login("dependabot[bot]") is True
     assert is_bot_login("renovate") is True
     assert is_bot_login("alice-dev") is False
 
     assert is_external_association("FIRST_TIME_CONTRIBUTOR") is True
+    assert is_first_time_association("FIRST_TIME_CONTRIBUTOR") is True
+    assert is_first_time_association("CONTRIBUTOR") is False
     assert is_external_association("NONE") is True
     assert is_external_association("MEMBER") is False
     assert is_external_association("OWNER") is False
@@ -28,19 +33,26 @@ def test_bot_and_external_classification() -> None:
     assert is_starter_friendly_labels(["help wanted"]) is True
     assert is_starter_friendly_labels(["wontfix"]) is False
 
+    assert classify_issue_difficulty(["good first issue"], 1) == "starter"
+    assert classify_issue_difficulty(["bug"], 2) == "intermediate"
+    assert classify_issue_difficulty(["architecture", "rfc"], 12) == "advanced"
+
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+    opp_high, _ = score_issue_opportunity(["good first issue"], 0, now - timedelta(days=3), True, now=now)
+    opp_low, _ = score_issue_opportunity(["bug"], 14, now - timedelta(days=300), False, now=now)
+    assert opp_high > opp_low
+
 
 def test_bus_factor_computation() -> None:
-    # One dominant contributor -> bus factor 1
     assert compute_bus_factor([90, 5, 5]) == 1
-    # Even distribution across 5 contributors -> 4 needed to reach 80%
     assert compute_bus_factor([20, 20, 20, 20, 20]) == 4
     assert compute_bus_factor([]) == 0
 
 
-def test_health_assessment_active_vs_abandoned() -> None:
-    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+def test_four_state_health_classification() -> None:
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 
-    # Healthy active repo
+    # 1. Active repo
     active_prs = [
         PRRecord(
             created_at=now - timedelta(days=i * 5 + 2),
@@ -51,6 +63,7 @@ def test_health_assessment_active_vs_abandoned() -> None:
             is_external=(i % 2 == 0),
             is_bot=False,
             author_login=f"dev{i % 6}",
+            author_association="FIRST_TIME_CONTRIBUTOR" if i % 4 == 0 else "CONTRIBUTOR",
         )
         for i in range(20)
     ]
@@ -76,14 +89,70 @@ def test_health_assessment_active_vs_abandoned() -> None:
         rollups=rollups,
         contributor_weights=[30, 28, 25, 22, 18, 15],
         latest_release_at=now - timedelta(days=14),
+        maintainer_weights=[30, 28, 25, 22],
+        review_counts=[8, 7, 6, 5],
+        open_issues_count=12,
+        has_graphql_timing=True,
         now=now,
     )
     assert healthy["activity_status"] == "active"
     assert healthy["health_score"] >= 80
-    assert healthy["bus_factor"] >= 4
-    assert healthy["oss_metrics"]["starter_issues_open"] == 1
+    assert healthy["oss_metrics"]["health_confidence"]["level"] == "high"
+    assert healthy["oss_metrics"]["first_time_prs_total"] > 0
+    assert healthy["oss_metrics"]["returning_external_prs_total"] > 0
 
-    # Abandoned repo (no commits/releases in > 180 days)
+    # 2. Stable mature repo: low commit activity MUST NOT be marked abandoned when backlog is clean
+    stable_rollups = build_weekly_rollups([], [], [], now=now)
+    stable = compute_health_assessment(
+        prs=[],
+        issues=[
+            IssueRecord(
+                created_at=now - timedelta(days=20),
+                first_response_at=now - timedelta(days=19),
+                closed_at=now - timedelta(days=18),
+                state="closed",
+                is_starter_friendly=False,
+                is_bot=False,
+            )
+        ],
+        rollups=stable_rollups,
+        contributor_weights=[300, 90, 20],
+        latest_release_at=now - timedelta(days=200),
+        open_issues_count=4,
+        has_graphql_timing=False,
+        now=now,
+    )
+    assert stable["activity_status"] == "stable"
+
+    # 3. At Risk repo: low activity + unreviewed external PRs + single-maintainer slow responses
+    at_risk_prs = [
+        PRRecord(
+            created_at=now - timedelta(days=40 + i * 10),
+            first_response_at=None,
+            merged_at=None,
+            closed_at=None,
+            state="open",
+            is_external=True,
+            is_bot=False,
+            author_login=f"ext{i}",
+            author_association="FIRST_TIME_CONTRIBUTOR",
+        )
+        for i in range(4)
+    ]
+    at_risk = compute_health_assessment(
+        prs=at_risk_prs,
+        issues=[],
+        rollups=stable_rollups,
+        contributor_weights=[50],
+        latest_release_at=now - timedelta(days=240),
+        maintainer_weights=[50],
+        open_issues_count=40,
+        has_graphql_timing=True,
+        now=now,
+    )
+    assert at_risk["activity_status"] == "at_risk"
+
+    # 4. Abandoned repo: zero commits/releases + stale backlog & unanswered PRs
     stale_prs = [
         PRRecord(
             created_at=now - timedelta(days=250),
@@ -93,8 +162,9 @@ def test_health_assessment_active_vs_abandoned() -> None:
             state="open",
             is_external=True,
             is_bot=False,
-            author_login="stranger",
+            author_login=f"stranger{i}",
         )
+        for i in range(3)
     ]
     stale_rollups = build_weekly_rollups(stale_prs, [], [], now=now)
     abandoned = compute_health_assessment(
@@ -102,14 +172,15 @@ def test_health_assessment_active_vs_abandoned() -> None:
         issues=[],
         rollups=stale_rollups,
         contributor_weights=[10],
-        latest_release_at=now - timedelta(days=300),
+        latest_release_at=now - timedelta(days=420),
+        open_issues_count=120,
         now=now,
     )
     assert abandoned["activity_status"] == "abandoned"
 
 
 def test_weekly_rollup_spike_detection() -> None:
-    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
     commit_weeks = []
     for w in range(52):
         wk_dt = now - timedelta(days=(51 - w) * 7)

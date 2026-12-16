@@ -1,7 +1,7 @@
-import type { RepoCard } from "../api/client";
+import type { ActivityStatus } from "../api/client";
 
 const STATUS_STYLES: Record<
-  RepoCard["activity_status"],
+  ActivityStatus,
   { label: string; dot: string; bg: string; text: string }
 > = {
   active: {
@@ -16,6 +16,12 @@ const STATUS_STYLES: Record<
     bg: "bg-sky-50 border-sky-200",
     text: "text-sky-800",
   },
+  at_risk: {
+    label: "At Risk",
+    dot: "bg-amber-600",
+    bg: "bg-amber-50 border-amber-200",
+    text: "text-amber-800",
+  },
   abandoned: {
     label: "Abandoned",
     dot: "bg-red-600",
@@ -24,7 +30,7 @@ const STATUS_STYLES: Record<
   },
 };
 
-export function StatusBadge({ status }: { status: RepoCard["activity_status"] }) {
+export function StatusBadge({ status }: { status: ActivityStatus }) {
   const cfg = STATUS_STYLES[status] ?? STATUS_STYLES.stable;
   return (
     <span
@@ -32,6 +38,29 @@ export function StatusBadge({ status }: { status: RepoCard["activity_status"] })
     >
       <span className={`h-1.5 w-1.5 rounded-full ${cfg.dot}`} />
       {cfg.label}
+    </span>
+  );
+}
+
+const CONFIDENCE_STYLES: Record<"high" | "medium" | "low", string> = {
+  high: "border-emerald-200 bg-emerald-50 text-emerald-800",
+  medium: "border-amber-200 bg-amber-50 text-amber-800",
+  low: "border-slate-200 bg-slate-100 text-slate-600",
+};
+
+export function ConfidenceBadge({
+  level,
+  reason,
+}: {
+  level: "high" | "medium" | "low";
+  reason?: string;
+}) {
+  return (
+    <span
+      title={reason}
+      className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase ${CONFIDENCE_STYLES[level]}`}
+    >
+      {level} conf.
     </span>
   );
 }

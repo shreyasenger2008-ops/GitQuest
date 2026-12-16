@@ -30,13 +30,26 @@ export function ComparePage() {
     initialParam ? initialParam.split(",").filter(Boolean) : []
   );
 
+  // Pick initial defaults once when entering /compare without query params
   useEffect(() => {
-    if (selected.length === 0 && listQuery.data?.repositories && listQuery.data.repositories.length >= 2) {
-      const defaults = listQuery.data.repositories.slice(0, 2).map((r) => r.full_name);
-      setSelected(defaults);
-      setSearchParams({ repos: defaults.join(",") }, { replace: true });
+    if (
+      selected.length === 0 &&
+      !initialParam &&
+      listQuery.data?.repositories &&
+      listQuery.data.repositories.length >= 2
+    ) {
+      setSelected(listQuery.data.repositories.slice(0, 2).map((r) => r.full_name));
     }
-  }, [listQuery.data, selected.length, setSearchParams]);
+  }, [initialParam, listQuery.data, selected.length]);
+
+  // Sync URL query params cleanly after render, avoiding setState-in-render warnings
+  useEffect(() => {
+    const target = selected.join(",");
+    const current = searchParams.get("repos") || "";
+    if (target !== current) {
+      setSearchParams(target ? { repos: target } : {}, { replace: true });
+    }
+  }, [selected, searchParams, setSearchParams]);
 
   const compareQuery = useQuery({
     queryKey: ["compare-repos", selected.join(",")],
@@ -46,17 +59,30 @@ export function ComparePage() {
 
   const toggleRepo = (fullName: string) => {
     setSelected((prev) => {
-      const next = prev.includes(fullName)
-        ? prev.filter((x) => x !== fullName)
-        : prev.length < 4
-        ? [...prev, fullName]
-        : prev;
-      setSearchParams(next.length ? { repos: next.join(",") } : {}, { replace: true });
-      return next;
+      if (prev.includes(fullName)) {
+        return prev.filter((x) => x !== fullName);
+      }
+      if (prev.length >= 4) return prev;
+      return [...prev, fullName];
     });
   };
 
   const repos = compareQuery.data?.repositories ?? [];
+
+  const maxHealth = Math.max(...repos.map((r) => r.health_score), -1);
+  const maxExtMerge = Math.max(
+    ...repos.map((r) => r.oss_metrics?.external_merge_rate_pct ?? 0),
+    -1
+  );
+  const replyTimes = repos
+    .map((r) => r.oss_metrics?.median_external_response_hours)
+    .filter((v): v is number => v !== null && v !== undefined);
+  const minReply = replyTimes.length > 0 ? Math.min(...replyTimes) : null;
+  const maxBus = Math.max(...repos.map((r) => r.bus_factor), -1);
+  const maxStarter = Math.max(
+    ...repos.map((r) => r.oss_metrics?.starter_issues_open ?? 0),
+    -1
+  );
 
   const pillarChartData =
     repos.length > 0
@@ -122,7 +148,10 @@ export function ComparePage() {
                 <tr className="border-b border-[var(--border-hairline)] bg-slate-50/70 text-xs text-slate-500">
                   <th className="px-4 py-3 font-medium">Metric</th>
                   {repos.map((r) => (
-                    <th key={r.full_name} className="px-4 py-3 font-mono font-semibold text-slate-900">
+                    <th
+                      key={r.full_name}
+                      className="px-4 py-3 font-mono font-semibold text-slate-900"
+                    >
                       <Link
                         to={`/repo/${r.owner}/${r.name}`}
                         className="hover:text-[var(--data-primary)]"
@@ -144,43 +173,105 @@ export function ComparePage() {
                 </tr>
                 <tr>
                   <td className="px-4 py-3 text-slate-600">Health Score</td>
-                  {repos.map((r) => (
-                    <td key={r.full_name} className="px-4 py-3 font-mono font-semibold text-slate-900">
-                      {r.health_score}/100
-                    </td>
-                  ))}
+                  {repos.map((r) => {
+                    const isBest = repos.length > 1 && r.health_score === maxHealth;
+                    return (
+                      <td
+                        key={r.full_name}
+                        className={`px-4 py-3 ${isBest ? "bg-emerald-50/50" : ""}`}
+                      >
+                        <div className="flex items-center gap-2 font-mono font-semibold text-slate-900">
+                          <span>{r.health_score}/100</span>
+                          {isBest && <BestTag />}
+                        </div>
+                        <div className="mt-1.5 h-1.5 w-28 overflow-hidden rounded-full bg-slate-100">
+                          <div
+                            className="h-full rounded-full bg-[var(--data-primary)]"
+                            style={{ width: `${Math.min(100, r.health_score)}%` }}
+                          />
+                        </div>
+                      </td>
+                    );
+                  })}
                 </tr>
                 <tr>
                   <td className="px-4 py-3 text-slate-600">External PR Merge Rate</td>
-                  {repos.map((r) => (
-                    <td key={r.full_name} className="px-4 py-3 font-mono text-slate-900">
-                      {r.oss_metrics?.external_merge_rate_pct ?? 0}%
-                    </td>
-                  ))}
+                  {repos.map((r) => {
+                    const val = r.oss_metrics?.external_merge_rate_pct ?? 0;
+                    const isBest = repos.length > 1 && val === maxExtMerge && val > 0;
+                    return (
+                      <td
+                        key={r.full_name}
+                        className={`px-4 py-3 font-mono text-slate-900 ${
+                          isBest ? "bg-emerald-50/50 font-semibold" : ""
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          {val}%{isBest && <BestTag />}
+                        </span>
+                      </td>
+                    );
+                  })}
                 </tr>
                 <tr>
                   <td className="px-4 py-3 text-slate-600">Median External 1st Reply</td>
-                  {repos.map((r) => (
-                    <td key={r.full_name} className="px-4 py-3 font-mono text-slate-900">
-                      {formatHours(r.oss_metrics?.median_external_response_hours ?? null)}
-                    </td>
-                  ))}
+                  {repos.map((r) => {
+                    const val = r.oss_metrics?.median_external_response_hours ?? null;
+                    const isBest =
+                      repos.length > 1 && minReply !== null && val !== null && val === minReply;
+                    return (
+                      <td
+                        key={r.full_name}
+                        className={`px-4 py-3 font-mono text-slate-900 ${
+                          isBest ? "bg-emerald-50/50 font-semibold" : ""
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          {formatHours(val)}
+                          {isBest && <BestTag />}
+                        </span>
+                      </td>
+                    );
+                  })}
                 </tr>
                 <tr>
                   <td className="px-4 py-3 text-slate-600">Bus Factor (80%)</td>
-                  {repos.map((r) => (
-                    <td key={r.full_name} className="px-4 py-3 font-mono text-slate-900">
-                      {r.bus_factor}
-                    </td>
-                  ))}
+                  {repos.map((r) => {
+                    const isBest = repos.length > 1 && r.bus_factor === maxBus && maxBus > 0;
+                    return (
+                      <td
+                        key={r.full_name}
+                        className={`px-4 py-3 font-mono text-slate-900 ${
+                          isBest ? "bg-emerald-50/50 font-semibold" : ""
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          {r.bus_factor}
+                          {isBest && <BestTag />}
+                        </span>
+                      </td>
+                    );
+                  })}
                 </tr>
                 <tr>
                   <td className="px-4 py-3 text-slate-600">Starter Issues Open</td>
-                  {repos.map((r) => (
-                    <td key={r.full_name} className="px-4 py-3 font-mono text-slate-900">
-                      {r.oss_metrics?.starter_issues_open ?? 0}
-                    </td>
-                  ))}
+                  {repos.map((r) => {
+                    const val = r.oss_metrics?.starter_issues_open ?? 0;
+                    const isBest = repos.length > 1 && val === maxStarter && maxStarter > 0;
+                    return (
+                      <td
+                        key={r.full_name}
+                        className={`px-4 py-3 font-mono text-slate-900 ${
+                          isBest ? "bg-emerald-50/50 font-semibold" : ""
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          {val}
+                          {isBest && <BestTag />}
+                        </span>
+                      </td>
+                    );
+                  })}
                 </tr>
                 <tr>
                   <td className="px-4 py-3 text-slate-600">Stars / Language</td>
@@ -226,5 +317,13 @@ export function ComparePage() {
         </>
       )}
     </div>
+  );
+}
+
+function BestTag() {
+  return (
+    <span className="rounded border border-emerald-200 bg-emerald-100 px-1.5 py-0.5 font-sans text-[10px] font-semibold uppercase text-emerald-800">
+      Best
+    </span>
   );
 }

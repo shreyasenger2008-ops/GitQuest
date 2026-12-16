@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analytics.scoring import classify_issue_difficulty, score_issue_opportunity
 from app.api.deps import get_optional_user
 from app.core.config import get_settings
 from app.db.models import (
@@ -93,22 +94,63 @@ def _serialize_repo_card(repo: Repository) -> dict[str, Any]:
 async def list_repositories(
     q: str | None = Query(default=None),
     status: str | None = Query(default=None),
+    language: str | None = Query(default=None),
+    min_health: float | None = Query(default=None, ge=0, le=100),
+    sort: str = Query(default="health"),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """List analyzed/cached repositories for the Explore gallery and compare picker."""
+    """List analyzed/cached repositories with search, multi-filter, and sort options."""
     stmt = select(Repository).order_by(desc(Repository.health_score), desc(Repository.stars))
     res = await db.execute(stmt)
-    repos = res.scalars().all()
+    all_repos = res.scalars().all()
+
+    available_languages = sorted(
+        {r.primary_language for r in all_repos if r.primary_language}
+    )
+
+    repos = list(all_repos)
     if q:
         needle = q.strip().lower()
         repos = [
             r
             for r in repos
-            if needle in r.full_name.lower() or (r.description and needle in r.description.lower())
+            if needle in r.full_name.lower()
+            or (r.description and needle in r.description.lower())
+            or any(needle in t.lower() for t in (r.topics_json or []))
         ]
     if status:
         repos = [r for r in repos if r.activity_status.lower() == status.lower()]
-    return {"repositories": [_serialize_repo_card(r) for r in repos]}
+    if language:
+        repos = [
+            r
+            for r in repos
+            if r.primary_language and r.primary_language.lower() == language.lower()
+        ]
+    if min_health is not None:
+        repos = [r for r in repos if r.health_score >= min_health]
+
+    if sort == "stars":
+        repos.sort(key=lambda r: r.stars, reverse=True)
+    elif sort == "response_time":
+        repos.sort(
+            key=lambda r: (
+                (r.oss_metrics_json or {}).get("median_external_response_hours")
+                if (r.oss_metrics_json or {}).get("median_external_response_hours") is not None
+                else 1e9
+            )
+        )
+    elif sort == "synced":
+        repos.sort(
+            key=lambda r: r.last_synced_at.timestamp() if r.last_synced_at else 0.0,
+            reverse=True,
+        )
+    else:
+        repos.sort(key=lambda r: (r.health_score, r.stars), reverse=True)
+
+    return {
+        "repositories": [_serialize_repo_card(r) for r in repos],
+        "available_languages": available_languages,
+    }
 
 
 @router.post("/repos/analyze")
@@ -283,32 +325,43 @@ async def get_repo_quests(
     )
     open_issues = issue_res.scalars().all()
 
-    starter_issues = [
-        {
-            "number": iss.github_number,
-            "title": iss.title,
-            "html_url": iss.html_url,
-            "labels": iss.labels_json,
-            "comments_count": iss.comments_count,
-            "is_starter_friendly": iss.is_starter_friendly,
-            "created_at": iss.created_at.isoformat(),
-        }
-        for iss in open_issues
-        if iss.is_starter_friendly
-    ]
-    other_open_issues = [
-        {
-            "number": iss.github_number,
-            "title": iss.title,
-            "html_url": iss.html_url,
-            "labels": iss.labels_json,
-            "comments_count": iss.comments_count,
-            "is_starter_friendly": False,
-            "created_at": iss.created_at.isoformat(),
-        }
-        for iss in open_issues
-        if not iss.is_starter_friendly
-    ][:12]
+    now = datetime.now(timezone.utc)
+    enriched_issues = []
+    for iss in open_issues:
+        labels = iss.labels_json or []
+        difficulty = classify_issue_difficulty(labels, iss.comments_count)
+        opp_score, opp_reason = score_issue_opportunity(
+            labels=labels,
+            comments_count=iss.comments_count,
+            created_at=iss.created_at,
+            is_starter=iss.is_starter_friendly,
+            now=now,
+        )
+        enriched_issues.append(
+            {
+                "number": iss.github_number,
+                "title": iss.title,
+                "html_url": iss.html_url,
+                "labels": labels,
+                "comments_count": iss.comments_count,
+                "is_starter_friendly": iss.is_starter_friendly,
+                "difficulty": difficulty,
+                "opportunity_score": opp_score,
+                "opportunity_reason": opp_reason,
+                "created_at": iss.created_at.isoformat(),
+            }
+        )
+
+    starter_issues = sorted(
+        [i for i in enriched_issues if i["is_starter_friendly"]],
+        key=lambda x: x["opportunity_score"],
+        reverse=True,
+    )
+    other_open_issues = sorted(
+        [i for i in enriched_issues if not i["is_starter_friendly"]],
+        key=lambda x: x["opportunity_score"],
+        reverse=True,
+    )[:12]
 
     pr_res = await db.execute(
         select(PullRequest)
@@ -518,19 +571,23 @@ async def github_webhook(
     settings = get_settings()
     raw_body = await request.body()
 
-    if settings.github_webhook_secret:
-        if not x_hub_signature_256 or not x_hub_signature_256.startswith("sha256="):
-            raise HTTPException(status_code=401, detail="Missing webhook signature.")
-        expected = (
-            "sha256="
-            + hmac.new(
-                settings.github_webhook_secret.encode("utf-8"),
-                raw_body,
-                hashlib.sha256,
-            ).hexdigest()
+    if not settings.github_webhook_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="GitHub webhook secret is not configured.",
         )
-        if not hmac.compare_digest(expected, x_hub_signature_256):
-            raise HTTPException(status_code=401, detail="Invalid webhook signature.")
+    if not x_hub_signature_256 or not x_hub_signature_256.startswith("sha256="):
+        raise HTTPException(status_code=401, detail="Missing webhook signature.")
+    expected = (
+        "sha256="
+        + hmac.new(
+            settings.github_webhook_secret.encode("utf-8"),
+            raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+    )
+    if not hmac.compare_digest(expected, x_hub_signature_256):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature.")
 
     if x_github_event == "ping":
         return {"accepted": True, "event": "ping"}

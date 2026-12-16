@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import secrets
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -57,3 +58,28 @@ def decode_session_jwt(token: str) -> dict | None:
         return jwt.decode(token, settings.app_secret_key, algorithms=["HS256"])
     except jwt.PyJWTError:
         return None
+
+
+def create_oauth_state(ttl_minutes: int = 10) -> str:
+    """Create a signed short-lived OAuth CSRF state parameter."""
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    payload = {
+        "purpose": "github_oauth_state",
+        "nonce": secrets.token_urlsafe(16),
+        "iat": now,
+        "exp": now + timedelta(minutes=ttl_minutes),
+    }
+    return jwt.encode(payload, settings.app_secret_key, algorithm="HS256")
+
+
+def verify_oauth_state(state: str | None) -> bool:
+    """Verify OAuth CSRF state token signature and purpose."""
+    if not state:
+        return False
+    settings = get_settings()
+    try:
+        payload = jwt.decode(state, settings.app_secret_key, algorithms=["HS256"])
+        return payload.get("purpose") == "github_oauth_state"
+    except jwt.PyJWTError:
+        return False

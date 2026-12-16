@@ -10,7 +10,7 @@ import {
   Sparkles,
 } from "lucide-react";
 
-import { api, type SyncJobStatus } from "../api/client";
+import { api, type QuestIssue, type SyncJobStatus } from "../api/client";
 import {
   LanguageDistributionBar,
   WeeklyActivityChart,
@@ -20,6 +20,7 @@ import {
   WeeklyContributionHeatmap,
 } from "../components/CollaborationGraph";
 import {
+  ConfidenceBadge,
   formatCompactNumber,
   formatHours,
   StatusBadge,
@@ -33,6 +34,12 @@ const PILLAR_LABELS: Record<string, string> = {
   bus_factor_diversity: "Bus Factor & Diversity",
   issue_triage_velocity: "Issue Triage Velocity",
   activity_stability: "Activity Stability",
+};
+
+const DIFFICULTY_STYLES: Record<string, string> = {
+  starter: "border-emerald-200 bg-emerald-50 text-emerald-800",
+  intermediate: "border-sky-200 bg-sky-50 text-sky-800",
+  advanced: "border-amber-200 bg-amber-50 text-amber-800",
 };
 
 export function RepoDashboardPage() {
@@ -141,15 +148,19 @@ export function RepoDashboardPage() {
   const { repository: repo, health_breakdown, languages, weekly_rollups, anomalies } =
     overviewQuery.data;
   const oss = repo.oss_metrics;
+  const confidence = oss?.health_confidence;
+  const evidenceLinks = oss?.evidence_links ?? [];
 
   return (
     <div className="space-y-6">
-      {/* Header Strip */}
       <section className="flex flex-col justify-between gap-4 border-b border-[var(--border-hairline)] pb-5 lg:flex-row lg:items-start">
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="font-mono text-xl font-semibold text-slate-900">{repo.full_name}</h1>
             <StatusBadge status={repo.activity_status} />
+            {confidence && (
+              <ConfidenceBadge level={confidence.level} reason={confidence.reason} />
+            )}
             {repo.license_name && (
               <span className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-600">
                 {repo.license_name}
@@ -205,7 +216,6 @@ export function RepoDashboardPage() {
         </div>
       )}
 
-      {/* Primary KPIs — Type, not icon-circle tiles */}
       <section
         data-tour="repo-kpis"
         className="grid grid-cols-2 gap-4 border-b border-[var(--border-hairline)] pb-6 sm:grid-cols-3 lg:grid-cols-5"
@@ -234,7 +244,11 @@ export function RepoDashboardPage() {
           <div className="mt-1 font-mono text-2xl font-semibold text-slate-900">
             {repo.bus_factor}
             <span className="ml-1 text-xs font-normal text-slate-500">
-              {repo.bus_factor === 1 ? "contributor" : "contributors"}
+              {oss?.top_maintainer_share_pct !== undefined
+                ? `(${oss.top_maintainer_share_pct}% top)`
+                : repo.bus_factor === 1
+                ? "contributor"
+                : "contributors"}
             </span>
           </div>
         </div>
@@ -246,21 +260,42 @@ export function RepoDashboardPage() {
         </div>
       </section>
 
-      {/* AI Onboarding Brief */}
       {repo.ai_summary && (
         <section
           data-tour="repo-brief"
           className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3.5"
         >
-          <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-600">
-            <Sparkles className="h-3.5 w-3.5 text-[var(--data-primary)]" />
-            Contributor Brief
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-600">
+              <Sparkles className="h-3.5 w-3.5 text-[var(--data-primary)]" />
+              Contributor Brief
+            </div>
+            {confidence && (
+              <span className="text-[11px] text-slate-500">{confidence.reason}</span>
+            )}
           </div>
           <p className="mt-1.5 text-sm leading-relaxed text-slate-800">{repo.ai_summary}</p>
+          {evidenceLinks.length > 0 && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-slate-200/70 pt-2.5">
+              <span className="text-[11px] font-medium text-slate-500">Supporting evidence:</span>
+              {evidenceLinks.map((ev) => (
+                <a
+                  key={`${ev.kind}-${ev.number}`}
+                  href={ev.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={ev.title}
+                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 hover:border-[var(--data-primary)] hover:text-[var(--data-primary)]"
+                >
+                  {ev.kind === "pr" ? "PR" : "Issue"} #{ev.number}
+                  <ExternalLink className="h-2.5 w-2.5" />
+                </a>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
-      {/* Navigation Tabs */}
       <div
         data-tour="repo-tabs"
         className="flex items-center gap-1 border-b border-[var(--border-hairline)]"
@@ -287,7 +322,6 @@ export function RepoDashboardPage() {
         ))}
       </div>
 
-      {/* Tab 1: Overview & Health */}
       {activeTab === "overview" && (
         <div className="grid gap-6 lg:grid-cols-12">
           <div className="space-y-6 lg:col-span-7">
@@ -295,7 +329,7 @@ export function RepoDashboardPage() {
               <div className="mb-4 flex items-center justify-between">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-900">
-                    26-Week Commit & PR Velocity
+                    26-Week Commit &amp; PR Velocity
                   </h2>
                   <p className="text-xs text-slate-500">
                     Non-bot PR merges alongside weekly commits; amber dots mark z-score spikes.
@@ -328,7 +362,12 @@ export function RepoDashboardPage() {
 
           <div className="lg:col-span-5">
             <div className="rounded-lg border border-[var(--border-hairline)] p-5">
-              <h2 className="text-sm font-semibold text-slate-900">Health Score Breakdown</h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-900">Health Score Breakdown</h2>
+                {confidence && (
+                  <ConfidenceBadge level={confidence.level} reason={confidence.reason} />
+                )}
+              </div>
               <p className="mt-0.5 text-xs text-slate-500">
                 Five weighted dimensions (20 pts each) explaining the {repo.health_score}/100 score.
               </p>
@@ -338,10 +377,13 @@ export function RepoDashboardPage() {
                   const pct = Math.min(100, Math.round((pillar.score / pillar.max) * 100));
                   return (
                     <div key={key} className="space-y-1.5">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium text-slate-800">
-                          {PILLAR_LABELS[key] ?? key}
-                        </span>
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-medium text-slate-800">
+                            {PILLAR_LABELS[key] ?? key}
+                          </span>
+                          {pillar.confidence && <ConfidenceBadge level={pillar.confidence} />}
+                        </div>
                         <span className="font-mono font-semibold text-slate-900">
                           {pillar.score}/{pillar.max}
                         </span>
@@ -352,7 +394,12 @@ export function RepoDashboardPage() {
                           style={{ width: `${pct}%` }}
                         />
                       </div>
-                      <p className="text-[11px] text-slate-500">{pillar.detail}</p>
+                      <p className="text-[11px] font-medium text-slate-700">{pillar.detail}</p>
+                      {pillar.explanation && (
+                        <p className="text-[11px] leading-snug text-slate-500">
+                          {pillar.explanation}
+                        </p>
+                      )}
                     </div>
                   );
                 })}
@@ -362,20 +409,39 @@ export function RepoDashboardPage() {
         </div>
       )}
 
-      {/* Tab 2: Quest Board */}
       {activeTab === "quests" && (
         <div className="space-y-6">
           {questsQuery.isLoading ? (
             <div className="h-64 animate-pulse rounded-lg bg-slate-100" />
           ) : questsQuery.data ? (
             <>
-              <div className="grid gap-4 sm:grid-cols-3">
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <div className="rounded-lg border border-[var(--border-hairline)] p-4">
-                  <div className="text-xs text-slate-500">External vs. Core Merge Rate</div>
+                  <div className="text-xs text-slate-500">First-Time Contributor PRs</div>
                   <div className="mt-1.5 font-mono text-lg font-semibold text-slate-900">
-                    {questsQuery.data.oss_metrics.external_merge_rate_pct}%{" "}
+                    {questsQuery.data.oss_metrics.first_time_merge_rate_pct ?? 0}%{" "}
                     <span className="text-xs font-normal text-slate-500">
-                      ext vs {questsQuery.data.oss_metrics.core_merge_rate_pct}% core
+                      ({questsQuery.data.oss_metrics.first_time_prs_merged ?? 0}/
+                      {questsQuery.data.oss_metrics.first_time_prs_total ?? 0} PRs)
+                    </span>
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-hairline)] p-4">
+                  <div className="text-xs text-slate-500">Returning External PRs</div>
+                  <div className="mt-1.5 font-mono text-lg font-semibold text-slate-900">
+                    {questsQuery.data.oss_metrics.returning_external_merge_rate_pct ?? 0}%{" "}
+                    <span className="text-xs font-normal text-slate-500">
+                      ({questsQuery.data.oss_metrics.returning_external_prs_merged ?? 0}/
+                      {questsQuery.data.oss_metrics.returning_external_prs_total ?? 0} PRs)
+                    </span>
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-hairline)] p-4">
+                  <div className="text-xs text-slate-500">Core vs. External Merge</div>
+                  <div className="mt-1.5 font-mono text-lg font-semibold text-slate-900">
+                    {questsQuery.data.oss_metrics.core_merge_rate_pct}%{" "}
+                    <span className="text-xs font-normal text-slate-500">
+                      core · {questsQuery.data.oss_metrics.external_merge_rate_pct}% ext
                     </span>
                   </div>
                 </div>
@@ -385,59 +451,36 @@ export function RepoDashboardPage() {
                     {formatHours(questsQuery.data.oss_metrics.median_issue_response_hours)}
                   </div>
                 </div>
-                <div className="rounded-lg border border-[var(--border-hairline)] p-4">
-                  <div className="text-xs text-slate-500">90-Day Throughput</div>
-                  <div className="mt-1.5 font-mono text-lg font-semibold text-slate-900">
-                    {questsQuery.data.oss_metrics.prs_merged_90d} PRs ·{" "}
-                    {questsQuery.data.oss_metrics.commits_90d} commits
-                  </div>
-                </div>
               </div>
 
               <div className="grid gap-6 lg:grid-cols-12">
-                <div className="rounded-lg border border-[var(--border-hairline)] p-5 lg:col-span-7">
-                  <h2 className="text-sm font-semibold text-slate-900">
-                    Starter-Friendly Open Issues
-                  </h2>
-                  <p className="mt-0.5 text-xs text-slate-500">
-                    Open issues tagged with good first issue or help wanted.
-                  </p>
-                  {questsQuery.data.starter_issues.length === 0 ? (
-                    <p className="mt-6 text-sm text-slate-500">
-                      No open starter-labeled issues found in the sync window. Check recent open
-                      issues or docs/test improvements.
+                <div className="space-y-5 rounded-lg border border-[var(--border-hairline)] p-5 lg:col-span-7">
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900">
+                      Ranked Contribution Opportunities
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      Open issues ranked by opportunity score (labels, recency, and low comment
+                      contention).
                     </p>
+                  </div>
+
+                  {questsQuery.data.starter_issues.length > 0 ? (
+                    <IssueQuestList issues={questsQuery.data.starter_issues} />
                   ) : (
-                    <ul className="mt-4 divide-y divide-[var(--border-hairline)]">
-                      {questsQuery.data.starter_issues.map((iss) => (
-                        <li key={iss.number} className="py-3">
-                          <a
-                            href={iss.html_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-sm font-medium text-slate-900 hover:text-[var(--data-primary)]"
-                          >
-                            <span className="mr-2 font-mono text-xs text-slate-400">
-                              #{iss.number}
-                            </span>
-                            {iss.title}
-                          </a>
-                          <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                            {iss.labels.map((lbl) => (
-                              <span
-                                key={lbl}
-                                className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800"
-                              >
-                                {lbl}
-                              </span>
-                            ))}
-                            <span className="font-mono text-[11px] text-slate-400">
-                              {iss.comments_count} {iss.comments_count === 1 ? "comment" : "comments"}
-                            </span>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
+                    <p className="rounded-md border border-dashed border-slate-200 p-3 text-xs text-slate-500">
+                      No open starter-labeled issues found. Showing ranked general open issues
+                      below.
+                    </p>
+                  )}
+
+                  {questsQuery.data.other_open_issues.length > 0 && (
+                    <div className="border-t border-[var(--border-hairline)] pt-4">
+                      <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                        Other Open Issues
+                      </h3>
+                      <IssueQuestList issues={questsQuery.data.other_open_issues.slice(0, 6)} />
+                    </div>
                   )}
                 </div>
 
@@ -486,7 +529,6 @@ export function RepoDashboardPage() {
         </div>
       )}
 
-      {/* Tab 3: Collaboration & Heatmap */}
       {activeTab === "network" && (
         <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -533,7 +575,7 @@ export function RepoDashboardPage() {
 
               <div className="rounded-lg border border-[var(--border-hairline)] p-5">
                 <h3 className="mb-3 text-sm font-semibold text-slate-900">
-                  Top Maintainers & Contributors
+                  Top Maintainers &amp; Contributors
                 </h3>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
@@ -573,5 +615,61 @@ export function RepoDashboardPage() {
         </div>
       )}
     </div>
+  );
+}
+
+function IssueQuestList({ issues }: { issues: QuestIssue[] }) {
+  return (
+    <ul className="divide-y divide-[var(--border-hairline)]">
+      {issues.map((iss) => {
+        const diff = iss.difficulty ?? (iss.is_starter_friendly ? "starter" : "intermediate");
+        return (
+          <li key={iss.number} className="py-3">
+            <div className="flex items-start justify-between gap-3">
+              <a
+                href={iss.html_url}
+                target="_blank"
+                rel="noreferrer"
+                className="text-sm font-medium text-slate-900 hover:text-[var(--data-primary)]"
+              >
+                <span className="mr-2 font-mono text-xs text-slate-400">#{iss.number}</span>
+                {iss.title}
+              </a>
+              {iss.opportunity_score !== undefined && (
+                <span
+                  title={iss.opportunity_reason}
+                  className="shrink-0 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-700"
+                >
+                  Opp {iss.opportunity_score}
+                </span>
+              )}
+            </div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+              <span
+                className={`rounded border px-2 py-0.5 text-[11px] font-medium capitalize ${
+                  DIFFICULTY_STYLES[diff] ?? DIFFICULTY_STYLES.intermediate
+                }`}
+              >
+                {diff}
+              </span>
+              {iss.labels.slice(0, 3).map((lbl) => (
+                <span
+                  key={lbl}
+                  className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-700"
+                >
+                  {lbl}
+                </span>
+              ))}
+              <span className="font-mono text-[11px] text-slate-400">
+                {iss.comments_count} {iss.comments_count === 1 ? "comment" : "comments"}
+              </span>
+              {iss.opportunity_reason && (
+                <span className="text-[11px] text-slate-400">· {iss.opportunity_reason}</span>
+              )}
+            </div>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

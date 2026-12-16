@@ -1,4 +1,4 @@
-"""Async GitHub REST and GraphQL client with rate-limit awareness."""
+"""Async GitHub REST and GraphQL client with rate-limit awareness and pagination."""
 
 import asyncio
 from datetime import datetime, timezone
@@ -132,9 +132,14 @@ class GitHubClient:
     def __init__(self, access_token: str | None = None) -> None:
         settings = get_settings()
         self.token = access_token or settings.github_fallback_token or None
+        self.rate_limit_remaining: int | None = None
+        self.rate_limit_reset_at: datetime | None = None
+        self.last_sync_truncated: bool = False
+        self.has_graphql_timing: bool = bool(self.token)
+
         headers = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": "GitQuest-OSS-Intelligence/0.1",
+            "User-Agent": "GitQuest-OSS-Intelligence/0.2",
             "X-GitHub-Api-Version": "2022-11-28",
         }
         if self.token:
@@ -147,14 +152,34 @@ class GitHubClient:
     async def __aexit__(self, *args: Any) -> None:
         await self._client.aclose()
 
+    def _track_rate_limit(self, response: httpx.Response) -> None:
+        rem = response.headers.get("X-RateLimit-Remaining")
+        rst = response.headers.get("X-RateLimit-Reset")
+        if rem is not None and rem.isdigit():
+            self.rate_limit_remaining = int(rem)
+        if rst is not None and rst.isdigit():
+            self.rate_limit_reset_at = datetime.fromtimestamp(int(rst), tz=timezone.utc)
+
+    def _low_quota_stop(self) -> bool:
+        """Stop extra pagination pages early if remaining API quota is critically low."""
+        threshold = 25 if self.token else 5
+        return self.rate_limit_remaining is not None and self.rate_limit_remaining <= threshold
+
     def _raise_for_status(self, response: httpx.Response) -> None:
+        self._track_rate_limit(response)
         if response.status_code == 404:
             raise GitHubAPIError("Repository not found on GitHub.", status_code=404)
         if response.status_code in (403, 429):
-            remaining = response.headers.get("X-RateLimit-Remaining")
-            if remaining == "0" or response.status_code == 429:
+            if self.rate_limit_remaining == 0 or response.status_code == 429:
+                reset_str = (
+                    f" Resets at {self.rate_limit_reset_at.strftime('%H:%M UTC')}."
+                    if self.rate_limit_reset_at
+                    else ""
+                )
                 raise GitHubAPIError(
-                    "GitHub API rate limit reached. Sign in with GitHub OAuth to continue with a 5,000 req/hr quota.",
+                    "GitHub API rate limit reached."
+                    + reset_str
+                    + " Sign in with GitHub OAuth or add a session PAT for a 5,000 req/hr quota.",
                     status_code=429,
                 )
             raise GitHubAPIError(
@@ -195,6 +220,7 @@ class GitHubClient:
             resp = await self._client.get(
                 f"{GITHUB_REST_BASE}/repos/{owner}/{name}/stats/commit_activity"
             )
+            self._track_rate_limit(resp)
             if resp.status_code == 202:
                 await asyncio.sleep(1.5 * (attempt + 1))
                 continue
@@ -243,10 +269,10 @@ class GitHubClient:
     async def fetch_pull_requests(
         self, owner: str, name: str, since_dt: datetime, max_items: int = 300
     ) -> list[dict[str, Any]]:
-        """Fetch recent PRs within window via GraphQL, falling back to REST if unauthenticated."""
+        """Fetch recent PRs within window via GraphQL, falling back to paginated REST."""
         if self.token:
             return await self._fetch_prs_graphql(owner, name, since_dt, max_items)
-        return await self._fetch_prs_rest_fallback(owner, name, since_dt, min(max_items, 100))
+        return await self._fetch_prs_rest_fallback(owner, name, since_dt, min(max_items, 200))
 
     async def _fetch_prs_graphql(
         self, owner: str, name: str, since_dt: datetime, max_items: int
@@ -254,6 +280,9 @@ class GitHubClient:
         results: list[dict[str, Any]] = []
         cursor: str | None = None
         while len(results) < max_items:
+            if self._low_quota_stop():
+                self.last_sync_truncated = True
+                break
             data = await self.graphql(
                 PULL_REQUESTS_QUERY, {"owner": owner, "name": name, "cursor": cursor}
             )
@@ -269,6 +298,9 @@ class GitHubClient:
                     break
                 results.append(node)
                 if len(results) >= max_items:
+                    self.last_sync_truncated = bool(
+                        (conn.get("pageInfo") or {}).get("hasNextPage")
+                    )
                     break
             if reached_cutoff or not (conn.get("pageInfo") or {}).get("hasNextPage"):
                 break
@@ -278,49 +310,70 @@ class GitHubClient:
     async def _fetch_prs_rest_fallback(
         self, owner: str, name: str, since_dt: datetime, max_items: int
     ) -> list[dict[str, Any]]:
-        """Lightweight REST fallback for unauthenticated public repo demos."""
-        raw_prs = await self.get_rest(
-            f"/repos/{owner}/{name}/pulls",
-            params={"state": "all", "sort": "created", "direction": "desc", "per_page": min(max_items, 100)},
-        )
+        """Paginated REST fallback for unauthenticated public repo scans."""
         normalized: list[dict[str, Any]] = []
-        for pr in raw_prs:
-            created = parse_gh_datetime(pr.get("created_at"))
-            if created and created < since_dt:
+        page = 1
+        while len(normalized) < max_items and page <= 3:
+            if self._low_quota_stop():
+                self.last_sync_truncated = True
                 break
-            user = pr.get("user") or {}
-            normalized.append(
-                {
-                    "number": pr["number"],
-                    "title": pr["title"],
-                    "url": pr["html_url"],
-                    "state": "MERGED" if pr.get("merged_at") else pr["state"].upper(),
-                    "authorAssociation": pr.get("author_association", "NONE"),
-                    "additions": 0,
-                    "deletions": 0,
-                    "changedFiles": 0,
-                    "createdAt": pr.get("created_at"),
-                    "mergedAt": pr.get("merged_at"),
-                    "closedAt": pr.get("closed_at"),
-                    "author": {
-                        "login": user.get("login"),
-                        "avatarUrl": user.get("avatar_url"),
-                    }
-                    if user.get("login")
-                    else None,
-                    "reviews": {"nodes": []},
-                    "comments": {"nodes": []},
-                }
+            raw_prs = await self.get_rest(
+                f"/repos/{owner}/{name}/pulls",
+                params={
+                    "state": "all",
+                    "sort": "created",
+                    "direction": "desc",
+                    "per_page": 100,
+                    "page": page,
+                },
             )
+            if not isinstance(raw_prs, list) or not raw_prs:
+                break
+            reached_cutoff = False
+            for pr in raw_prs:
+                created = parse_gh_datetime(pr.get("created_at"))
+                if created and created < since_dt:
+                    reached_cutoff = True
+                    break
+                user = pr.get("user") or {}
+                normalized.append(
+                    {
+                        "number": pr["number"],
+                        "title": pr["title"],
+                        "url": pr["html_url"],
+                        "state": "MERGED" if pr.get("merged_at") else pr["state"].upper(),
+                        "authorAssociation": pr.get("author_association", "NONE"),
+                        "additions": 0,
+                        "deletions": 0,
+                        "changedFiles": 0,
+                        "createdAt": pr.get("created_at"),
+                        "mergedAt": pr.get("merged_at"),
+                        "closedAt": pr.get("closed_at"),
+                        "author": {
+                            "login": user.get("login"),
+                            "avatarUrl": user.get("avatar_url"),
+                        }
+                        if user.get("login")
+                        else None,
+                        "reviews": {"nodes": []},
+                        "comments": {"nodes": []},
+                    }
+                )
+                if len(normalized) >= max_items:
+                    self.last_sync_truncated = True
+                    break
+            if reached_cutoff or len(raw_prs) < 100:
+                break
+            page += 1
         return normalized
 
     async def fetch_issues(
         self, owner: str, name: str, since_dt: datetime, max_items: int = 250
     ) -> list[dict[str, Any]]:
-        """Fetch recent issues within window via GraphQL, falling back to REST."""
+        """Fetch recent issues within window via GraphQL, falling back to paginated REST."""
         if self.token:
             return await self._fetch_issues_graphql(owner, name, since_dt, max_items)
-        return await self._fetch_issues_rest_fallback(owner, name, since_dt, min(max_items, 100))
+        return await self._fetch_issues_rest_fallback(owner, name, since_dt, min(max_items, 200))
 
     async def _fetch_issues_graphql(
         self, owner: str, name: str, since_dt: datetime, max_items: int
@@ -328,6 +381,9 @@ class GitHubClient:
         results: list[dict[str, Any]] = []
         cursor: str | None = None
         while len(results) < max_items:
+            if self._low_quota_stop():
+                self.last_sync_truncated = True
+                break
             data = await self.graphql(
                 ISSUES_QUERY, {"owner": owner, "name": name, "cursor": cursor}
             )
@@ -343,6 +399,9 @@ class GitHubClient:
                     break
                 results.append(node)
                 if len(results) >= max_items:
+                    self.last_sync_truncated = bool(
+                        (conn.get("pageInfo") or {}).get("hasNextPage")
+                    )
                     break
             if reached_cutoff or not (conn.get("pageInfo") or {}).get("hasNextPage"):
                 break
@@ -352,36 +411,57 @@ class GitHubClient:
     async def _fetch_issues_rest_fallback(
         self, owner: str, name: str, since_dt: datetime, max_items: int
     ) -> list[dict[str, Any]]:
-        raw_items = await self.get_rest(
-            f"/repos/{owner}/{name}/issues",
-            params={"state": "all", "sort": "created", "direction": "desc", "per_page": min(max_items, 100)},
-        )
         normalized: list[dict[str, Any]] = []
-        for item in raw_items:
-            if "pull_request" in item:
-                continue
-            created = parse_gh_datetime(item.get("created_at"))
-            if created and created < since_dt:
+        page = 1
+        while len(normalized) < max_items and page <= 3:
+            if self._low_quota_stop():
+                self.last_sync_truncated = True
                 break
-            user = item.get("user") or {}
-            normalized.append(
-                {
-                    "number": item["number"],
-                    "title": item["title"],
-                    "url": item["html_url"],
-                    "state": item["state"].upper(),
-                    "createdAt": item.get("created_at"),
-                    "closedAt": item.get("closed_at"),
-                    "author": {
-                        "login": user.get("login"),
-                        "avatarUrl": user.get("avatar_url"),
-                    }
-                    if user.get("login")
-                    else None,
-                    "labels": {
-                        "nodes": [{"name": lbl["name"]} for lbl in (item.get("labels") or [])]
-                    },
-                    "comments": {"totalCount": item.get("comments", 0), "nodes": []},
-                }
+            raw_items = await self.get_rest(
+                f"/repos/{owner}/{name}/issues",
+                params={
+                    "state": "all",
+                    "sort": "created",
+                    "direction": "desc",
+                    "per_page": 100,
+                    "page": page,
+                },
             )
+            if not isinstance(raw_items, list) or not raw_items:
+                break
+            reached_cutoff = False
+            for item in raw_items:
+                if "pull_request" in item:
+                    continue
+                created = parse_gh_datetime(item.get("created_at"))
+                if created and created < since_dt:
+                    reached_cutoff = True
+                    break
+                user = item.get("user") or {}
+                normalized.append(
+                    {
+                        "number": item["number"],
+                        "title": item["title"],
+                        "url": item["html_url"],
+                        "state": item["state"].upper(),
+                        "createdAt": item.get("created_at"),
+                        "closedAt": item.get("closed_at"),
+                        "author": {
+                            "login": user.get("login"),
+                            "avatarUrl": user.get("avatar_url"),
+                        }
+                        if user.get("login")
+                        else None,
+                        "labels": {
+                            "nodes": [{"name": lbl["name"]} for lbl in (item.get("labels") or [])]
+                        },
+                        "comments": {"totalCount": item.get("comments", 0), "nodes": []},
+                    }
+                )
+                if len(normalized) >= max_items:
+                    self.last_sync_truncated = True
+                    break
+            if reached_cutoff or len(raw_items) < 100:
+                break
+            page += 1
         return normalized

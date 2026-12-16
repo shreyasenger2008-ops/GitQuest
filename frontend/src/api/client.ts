@@ -1,7 +1,25 @@
+export interface EvidenceLink {
+  kind: "pr" | "issue";
+  number: number;
+  title: string;
+  url: string;
+}
+
+export interface ConfidenceInfo {
+  level: "high" | "medium" | "low";
+  reason: string;
+}
+
 export interface OssMetrics {
   external_prs_total: number;
   external_prs_merged: number;
   external_merge_rate_pct: number;
+  first_time_prs_total?: number;
+  first_time_prs_merged?: number;
+  first_time_merge_rate_pct?: number;
+  returning_external_prs_total?: number;
+  returning_external_prs_merged?: number;
+  returning_external_merge_rate_pct?: number;
   core_prs_total: number;
   core_merge_rate_pct: number;
   median_external_response_hours: number | null;
@@ -9,7 +27,14 @@ export interface OssMetrics {
   starter_issues_open: number;
   commits_90d: number;
   prs_merged_90d: number;
+  maintainer_bus_factor?: number;
+  top_maintainer_share_pct?: number;
+  review_concentration_pct?: number | null;
+  health_confidence?: ConfidenceInfo;
+  evidence_links?: EvidenceLink[];
 }
+
+export type ActivityStatus = "active" | "stable" | "at_risk" | "abandoned";
 
 export interface RepoCard {
   id: number;
@@ -23,7 +48,7 @@ export interface RepoCard {
   forks: number;
   open_issues_count: number;
   health_score: number;
-  activity_status: "active" | "stable" | "abandoned";
+  activity_status: ActivityStatus;
   bus_factor: number;
   oss_metrics: OssMetrics;
   last_synced_at: string | null;
@@ -32,7 +57,9 @@ export interface RepoCard {
 export interface HealthPillar {
   score: number;
   max: number;
+  confidence?: "high" | "medium" | "low";
   detail: string;
+  explanation?: string;
 }
 
 export interface WeeklyRollup {
@@ -71,6 +98,9 @@ export interface QuestIssue {
   labels: string[];
   comments_count: number;
   is_starter_friendly: boolean;
+  difficulty?: "starter" | "intermediate" | "advanced";
+  opportunity_score?: number;
+  opportunity_reason?: string;
   created_at: string;
 }
 
@@ -175,6 +205,14 @@ export interface SystemCapabilities {
   ai_provider: "gemini" | "openai" | "deterministic";
 }
 
+export interface ListReposParams {
+  q?: string;
+  status?: string;
+  language?: string;
+  minHealth?: number;
+  sort?: string;
+}
+
 const TOKEN_STORAGE_KEY = "gitquest_session_token";
 const SESSION_PAT_KEY = "gitquest_session_pat";
 
@@ -227,12 +265,19 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  listRepos: (q?: string, status?: string) => {
+  listRepos: (opts: ListReposParams = {}) => {
     const params = new URLSearchParams();
-    if (q) params.set("q", q);
-    if (status) params.set("status", status);
+    if (opts.q) params.set("q", opts.q);
+    if (opts.status) params.set("status", opts.status);
+    if (opts.language) params.set("language", opts.language);
+    if (opts.minHealth !== undefined && opts.minHealth > 0) {
+      params.set("min_health", String(opts.minHealth));
+    }
+    if (opts.sort) params.set("sort", opts.sort);
     const qs = params.toString();
-    return apiFetch<{ repositories: RepoCard[] }>(`/api/repos${qs ? `?${qs}` : ""}`);
+    return apiFetch<{ repositories: RepoCard[]; available_languages: string[] }>(
+      `/api/repos${qs ? `?${qs}` : ""}`
+    );
   },
   analyzeRepo: (repo: string, force = false) =>
     apiFetch<{ cached: boolean; job_id: number | null; status: string; full_name: string }>(

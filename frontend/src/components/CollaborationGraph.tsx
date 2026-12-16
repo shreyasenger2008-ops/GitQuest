@@ -44,11 +44,11 @@ export function CollaborationNetworkGraph({
           .id((d) => d.id)
           .distance(76)
       )
-      .force("charge", d3.forceManyBody().strength(-190))
+      .force("charge", d3.forceManyBody().strength(-270))
       .force("center", d3.forceCenter(width / 2, height / 2))
       .force(
         "collide",
-        d3.forceCollide<SimNode>().radius((d) => 26 + Math.min(Math.sqrt(d.weight), 14))
+        d3.forceCollide<SimNode>().radius((d) => 34 + Math.min(Math.sqrt(d.weight), 14))
       );
 
     const linkSelection = svg

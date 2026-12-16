@@ -13,7 +13,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
+from app.core.security import create_oauth_state, verify_oauth_state
 from app.db.models import Contributor, PRReview, Repository, SyncJob
 from app.db.seed import seed_demo_repositories_if_empty
 from app.db.session import Base, get_db
@@ -27,6 +28,8 @@ class _MockGitHubClient:
 
     def __init__(self, access_token: str | None = None) -> None:
         self.access_token = access_token
+        self.has_graphql_timing = bool(access_token)
+        self.last_sync_truncated = False
 
     async def __aenter__(self) -> "_MockGitHubClient":
         return self
@@ -282,3 +285,33 @@ async def test_capabilities_and_signed_webhook(webhook_client: AsyncClient) -> N
         mock_enqueue.assert_called_once()
     finally:
         settings.github_webhook_secret = old_secret
+
+
+async def test_security_hardening_guards(webhook_client: AsyncClient) -> None:
+    # 1. Unsigned webhook endpoint must reject requests when secret is not configured
+    settings = get_settings()
+    old_secret = settings.github_webhook_secret
+    settings.github_webhook_secret = ""
+    try:
+        resp = await webhook_client.post(
+            "/api/webhooks/github",
+            json={"repository": {"full_name": "fastapi/fastapi"}},
+        )
+        assert resp.status_code == 503
+    finally:
+        settings.github_webhook_secret = old_secret
+
+    # 2. OAuth state token verification
+    state = create_oauth_state()
+    assert verify_oauth_state(state) is True
+    assert verify_oauth_state("tampered-state") is False
+    assert verify_oauth_state(None) is False
+
+    # 3. Security headers on API responses
+    health = await webhook_client.get("/health")
+    assert health.headers.get("x-content-type-options") == "nosniff"
+    assert health.headers.get("x-frame-options") == "DENY"
+
+    # 4. Production settings require strong APP_SECRET_KEY
+    with pytest.raises(ValueError):
+        Settings(environment="production", app_secret_key="short")

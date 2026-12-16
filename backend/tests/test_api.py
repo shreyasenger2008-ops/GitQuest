@@ -34,17 +34,28 @@ async def client() -> AsyncGenerator[AsyncClient, None]:
     await engine.dispose()
 
 
-async def test_health_and_seeded_repos_list(client: AsyncClient) -> None:
+async def test_health_and_seeded_repos_list_and_filters(client: AsyncClient) -> None:
     resp = await client.get("/health")
     assert resp.status_code == 200
     assert resp.json()["status"] == "ok"
 
     repos_resp = await client.get("/api/repos")
     assert repos_resp.status_code == 200
-    repos = repos_resp.json()["repositories"]
-    assert len(repos) == 3
-    names = {r["full_name"] for r in repos}
-    assert {"fastapi/fastapi", "vitejs/vite", "legacy-ui/classic-grid"} == names
+    body = repos_resp.json()
+    repos = body["repositories"]
+    assert len(repos) == 5
+    statuses = {r["activity_status"] for r in repos}
+    assert {"active", "stable", "at_risk", "abandoned"} <= statuses
+    assert "Python" in body["available_languages"]
+
+    # Filter by status=at_risk and language=Python
+    at_risk_resp = await client.get("/api/repos?status=at_risk")
+    assert at_risk_resp.status_code == 200
+    assert len(at_risk_resp.json()["repositories"]) == 1
+
+    py_resp = await client.get("/api/repos?language=Python&min_health=70&sort=stars")
+    assert py_resp.status_code == 200
+    assert py_resp.json()["repositories"][0]["full_name"] == "fastapi/fastapi"
 
 
 async def test_repo_overview_quests_network_and_compare(client: AsyncClient) -> None:
@@ -53,11 +64,16 @@ async def test_repo_overview_quests_network_and_compare(client: AsyncClient) -> 
     ov_data = ov.json()
     assert ov_data["repository"]["full_name"] == "fastapi/fastapi"
     assert len(ov_data["health_breakdown"]) == 5
+    assert "confidence" in ov_data["health_breakdown"]["maintenance_cadence"]
+    assert "explanation" in ov_data["health_breakdown"]["maintenance_cadence"]
     assert len(ov_data["weekly_rollups"]) >= 50
 
     quests = await client.get("/api/repos/fastapi/fastapi/quests")
     assert quests.status_code == 200
-    assert len(quests.json()["starter_issues"]) >= 1
+    q_data = quests.json()
+    assert len(q_data["starter_issues"]) >= 1
+    assert "difficulty" in q_data["starter_issues"][0]
+    assert "opportunity_score" in q_data["starter_issues"][0]
 
     network = await client.get("/api/repos/fastapi/fastapi/network")
     assert network.status_code == 200

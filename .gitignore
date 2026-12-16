@@ -19,6 +19,9 @@ frontend/.vite/
 
 # Environment & IDE
 .env
-.env.local
+.env.*
+!.env.example
+*.pem
+*.key
 .DS_Store
 Thumbs.db

@@ -4,12 +4,18 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, GitFork, RefreshCw, Scale, Star } from "lucide-react";
 
 import { api, type RepoCard, type SyncJobStatus } from "../api/client";
-import { formatCompactNumber, formatHours, StatusBadge } from "../components/StatusBadge";
+import {
+  ConfidenceBadge,
+  formatCompactNumber,
+  formatHours,
+  StatusBadge,
+} from "../components/StatusBadge";
 
 const STATUS_FILTERS = [
   { key: "", label: "All Repositories" },
   { key: "active", label: "Active" },
   { key: "stable", label: "Stable" },
+  { key: "at_risk", label: "At Risk" },
   { key: "abandoned", label: "Abandoned" },
 ];
 
@@ -21,13 +27,23 @@ export function ExplorePage() {
   const [repoInput, setRepoInput] = useState("");
   const [filterText, setFilterText] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [languageFilter, setLanguageFilter] = useState("");
+  const [minHealth, setMinHealth] = useState(0);
+  const [sortBy, setSortBy] = useState("health");
   const [activeJobId, setActiveJobId] = useState<number | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [selectedForCompare, setSelectedForCompare] = useState<string[]>([]);
 
   const reposQuery = useQuery({
-    queryKey: ["repos", filterText, statusFilter],
-    queryFn: () => api.listRepos(filterText || undefined, statusFilter || undefined),
+    queryKey: ["repos", filterText, statusFilter, languageFilter, minHealth, sortBy],
+    queryFn: () =>
+      api.listRepos({
+        q: filterText || undefined,
+        status: statusFilter || undefined,
+        language: languageFilter || undefined,
+        minHealth: minHealth > 0 ? minHealth : undefined,
+        sort: sortBy,
+      }),
   });
 
   const jobQuery = useQuery<SyncJobStatus>({
@@ -105,6 +121,7 @@ export function ExplorePage() {
   };
 
   const repos = reposQuery.data?.repositories ?? [];
+  const availableLanguages = reposQuery.data?.available_languages ?? [];
 
   return (
     <div className="space-y-6">
@@ -195,12 +212,49 @@ export function ExplorePage() {
           ))}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Filter by language"
+            value={languageFilter}
+            onChange={(e) => setLanguageFilter(e.target.value)}
+            className="rounded-md border border-[var(--border-hairline)] bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:border-slate-400 focus:outline-none"
+          >
+            <option value="">All Languages</option>
+            {availableLanguages.map((lang) => (
+              <option key={lang} value={lang}>
+                {lang}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Minimum health score"
+            value={minHealth}
+            onChange={(e) => setMinHealth(Number(e.target.value))}
+            className="rounded-md border border-[var(--border-hairline)] bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:border-slate-400 focus:outline-none"
+          >
+            <option value={0}>Any Health</option>
+            <option value={75}>Health 75+</option>
+            <option value={50}>Health 50+</option>
+          </select>
+
+          <select
+            aria-label="Sort repositories"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value)}
+            className="rounded-md border border-[var(--border-hairline)] bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:border-slate-400 focus:outline-none"
+          >
+            <option value="health">Sort: Health Score</option>
+            <option value="stars">Sort: Stars</option>
+            <option value="response_time">Sort: Fastest Reply</option>
+            <option value="synced">Sort: Recently Synced</option>
+          </select>
+
           <input
             type="text"
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
-            placeholder="Filter analyzed repos..."
+            placeholder="Search name, topic, text..."
             className="rounded-md border border-[var(--border-hairline)] bg-white px-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none"
           />
 
@@ -229,7 +283,7 @@ export function ExplorePage() {
         <div className="rounded-lg border border-dashed border-slate-300 py-14 text-center">
           <p className="text-sm font-medium text-slate-700">No analyzed repositories match.</p>
           <p className="mt-1 text-xs text-slate-500">
-            Enter any public GitHub repository above to run an intelligence scan.
+            Adjust filters or enter any public GitHub repository above to run an intelligence scan.
           </p>
         </div>
       ) : (
@@ -325,16 +379,24 @@ function RepoShowcaseCard({
           </div>
         </div>
 
-        <div className="mt-4 flex items-center justify-between">
-          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-600">
-            <input
-              type="checkbox"
-              checked={selected}
-              onChange={onToggleCompare}
-              className="rounded border-slate-300"
-            />
-            Compare
-          </label>
+        <div className="mt-4 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-600">
+              <input
+                type="checkbox"
+                checked={selected}
+                onChange={onToggleCompare}
+                className="rounded border-slate-300"
+              />
+              Compare
+            </label>
+            {oss?.health_confidence && (
+              <ConfidenceBadge
+                level={oss.health_confidence.level}
+                reason={oss.health_confidence.reason}
+              />
+            )}
+          </div>
           <Link
             to={`/repo/${repo.owner}/${repo.name}`}
             className="inline-flex items-center gap-1 text-xs font-medium text-[var(--data-primary)] hover:underline"

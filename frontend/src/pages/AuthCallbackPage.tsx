@@ -10,11 +10,13 @@ export function AuthCallbackPage() {
   const queryClient = useQueryClient();
 
   useEffect(() => {
-    const token = searchParams.get("token");
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    const token = hashParams.get("token") || searchParams.get("token");
     if (token) {
       setStoredToken(token);
       queryClient.invalidateQueries({ queryKey: ["auth-me"] });
     }
+    window.history.replaceState(null, "", "/");
     navigate("/", { replace: true });
   }, [navigate, queryClient, searchParams]);
 

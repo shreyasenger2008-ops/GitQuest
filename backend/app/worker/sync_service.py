@@ -1,5 +1,6 @@
 """Repository ingestion pipeline: fetches GitHub data, normalizes records, and computes analytics."""
 
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -31,6 +32,8 @@ from app.db.models import (
 )
 from app.db.session import AsyncSessionLocal
 from app.github.client import GitHubAPIError, GitHubClient, parse_gh_datetime
+
+logger = logging.getLogger(__name__)
 
 
 def _first_non_author_timestamp(
@@ -186,6 +189,9 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
                     repo.owner, repo.name, since_dt, max_items=settings.max_issues_per_sync
                 )
 
+                has_graphql_timing = gh.has_graphql_timing
+                was_truncated = gh.last_sync_truncated
+
             await _update_job(
                 session,
                 job,
@@ -229,8 +235,15 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
                     contrib_stats[c.id]["role"] = "maintainer"
                 return contrib_stats[c.id]
 
-            # Seed REST commit counts per contributor
-            for rc in bundle["contributors"]:
+            # Seed REST commit counts and identify core maintainers from top committers
+            human_rest_contribs = [
+                rc
+                for rc in bundle["contributors"]
+                if rc.get("login") and not is_bot_login(rc.get("login"))
+            ]
+            total_rest_commits = sum(int(rc.get("contributions", 0)) for rc in human_rest_contribs) or 1
+
+            for idx, rc in enumerate(bundle["contributors"]):
                 login = rc.get("login")
                 if not login:
                     continue
@@ -241,11 +254,20 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
                     avatar_url=rc.get("avatar_url"),
                     github_id=rc.get("id"),
                 )
-                st = ensure_stat(c)
-                st["commits_count"] = int(rc.get("contributions", 0))
+                commits_num = int(rc.get("contributions", 0))
+                is_likely_maintainer = (
+                    not c.is_bot
+                    and (
+                        login.lower() == repo.owner.lower()
+                        or (idx < 3 and commits_num / total_rest_commits >= 0.12)
+                    )
+                )
+                st = ensure_stat(c, role="maintainer" if is_likely_maintainer else "external")
+                st["commits_count"] = commits_num
 
             pr_records: list[PRRecord] = []
             recent_merged_titles: list[str] = []
+            evidence_links: list[dict[str, Any]] = []
 
             for raw_pr in raw_prs:
                 author_data = raw_pr.get("author") or {}
@@ -295,6 +317,15 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
 
                 if merged_at and len(recent_merged_titles) < 6:
                     recent_merged_titles.append(pr_model.title)
+                    if len(evidence_links) < 2:
+                        evidence_links.append(
+                            {
+                                "kind": "pr",
+                                "number": pr_model.github_number,
+                                "title": pr_model.title,
+                                "url": pr_model.html_url,
+                            }
+                        )
 
                 if author_obj:
                     st = ensure_stat(author_obj, role="external" if is_ext else "maintainer")
@@ -325,7 +356,7 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
                         )
                     )
                     if not rev_contrib.is_bot and (not author_obj or rev_contrib.id != author_obj.id):
-                        rst = ensure_stat(rev_contrib)
+                        rst = ensure_stat(rev_contrib, role="maintainer")
                         rst["reviews_given"] += 1
                         if not rst["last_active_at"] or sub_at > rst["last_active_at"]:
                             rst["last_active_at"] = sub_at
@@ -340,6 +371,7 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
                         is_external=is_ext,
                         is_bot=author_obj.is_bot if author_obj else False,
                         author_login=author_login,
+                        author_association=assoc,
                     )
                 )
 
@@ -388,6 +420,15 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
 
                 if state_str == "open" and starter and len(starter_issue_titles) < 5:
                     starter_issue_titles.append(issue_model.title)
+                    if len(evidence_links) < 4:
+                        evidence_links.append(
+                            {
+                                "kind": "issue",
+                                "number": issue_model.github_number,
+                                "title": issue_model.title,
+                                "url": issue_model.html_url,
+                            }
+                        )
 
                 issue_records.append(
                     IssueRecord(
@@ -400,8 +441,22 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
                     )
                 )
 
-            # Persist RepoContributor rows and compute non-bot activity weights for Bus Factor
+            # Fallback evidence from recent PRs/issues if none were merged/starter-labeled
+            if len(evidence_links) < 2 and raw_prs:
+                for raw_pr in raw_prs[:2]:
+                    evidence_links.append(
+                        {
+                            "kind": "pr",
+                            "number": int(raw_pr["number"]),
+                            "title": str(raw_pr.get("title", ""))[:120],
+                            "url": str(raw_pr.get("url", "")),
+                        }
+                    )
+
             human_weights: list[int] = []
+            maintainer_weights: list[int] = []
+            review_counts: list[int] = []
+
             for contrib_id, st in contrib_stats.items():
                 session.add(
                     RepoContributor(
@@ -415,12 +470,15 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
                         last_active_at=st["last_active_at"],
                     )
                 )
-                # Look up cached contributor is_bot
                 c_obj = await session.get(Contributor, contrib_id)
                 if c_obj and not c_obj.is_bot:
                     weight = st["prs_merged"] * 3 + st["reviews_given"] * 2 + min(st["commits_count"], 50)
                     if weight > 0:
                         human_weights.append(weight)
+                        if st["role"] == "maintainer":
+                            maintainer_weights.append(weight)
+                    if st["reviews_given"] > 0:
+                        review_counts.append(st["reviews_given"])
 
             rollups = build_weekly_rollups(
                 prs=pr_records,
@@ -436,7 +494,13 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
                 rollups=rollups,
                 contributor_weights=human_weights,
                 latest_release_at=repo.latest_release_at,
+                maintainer_weights=maintainer_weights,
+                review_counts=review_counts,
+                open_issues_count=repo.open_issues_count,
+                has_graphql_timing=has_graphql_timing,
+                was_truncated=was_truncated,
             )
+            assessment["oss_metrics"]["evidence_links"] = evidence_links[:4]
 
             repo.health_score = assessment["health_score"]
             repo.health_breakdown_json = assessment["health_breakdown"]
@@ -449,6 +513,7 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
                 assessment=assessment,
                 recent_pr_titles=recent_merged_titles,
                 starter_issue_titles=starter_issue_titles,
+                evidence_links=evidence_links[:4],
             )
             repo.last_synced_at = datetime.now(timezone.utc)
 
@@ -471,12 +536,13 @@ async def run_repository_sync(job_id: int, override_token: str | None = None) ->
                 error_message=str(exc),
                 finished=True,
             )
-        except Exception as exc:
+        except Exception:
+            logger.exception("Unexpected sync error for job_id=%s repo=%s", job_id, job.repo_full_name)
             await _update_job(
                 session,
                 job,
                 status="failed",
                 stage="Unexpected sync error",
-                error_message=str(exc),
+                error_message="An internal sync error occurred. Check server logs for details.",
                 finished=True,
             )

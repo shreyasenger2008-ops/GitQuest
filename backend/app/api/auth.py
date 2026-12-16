@@ -10,7 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_optional_user
 from app.core.config import get_settings
-from app.core.security import create_session_jwt, encrypt_token
+from app.core.security import (
+    create_oauth_state,
+    create_session_jwt,
+    encrypt_token,
+    verify_oauth_state,
+)
 from app.db.models import User
 from app.db.session import get_db
 
@@ -40,6 +45,7 @@ async def github_login() -> RedirectResponse:
             "client_id": settings.github_client_id,
             "redirect_uri": settings.github_redirect_uri,
             "scope": "read:user public_repo",
+            "state": create_oauth_state(),
         }
     )
     return RedirectResponse(f"https://github.com/login/oauth/authorize?{params}")
@@ -48,12 +54,15 @@ async def github_login() -> RedirectResponse:
 @router.get("/github/callback")
 async def github_callback(
     code: str,
+    state: str | None = None,
     db: AsyncSession = Depends(get_db),
 ) -> RedirectResponse:
     """Exchange GitHub OAuth code for token, upsert user, and redirect with session JWT."""
     settings = get_settings()
     if not settings.github_client_id or not settings.github_client_secret:
         raise HTTPException(status_code=501, detail="GitHub OAuth is not configured.")
+    if not verify_oauth_state(state):
+        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state.")
 
     async with httpx.AsyncClient(timeout=15.0) as client:
         token_resp = await client.post(
@@ -103,7 +112,7 @@ async def github_callback(
     await db.refresh(user)
 
     jwt_token = create_session_jwt(user.id, user.login)
-    return RedirectResponse(f"{settings.frontend_url}/auth/callback?token={jwt_token}")
+    return RedirectResponse(f"{settings.frontend_url}/auth/callback#token={jwt_token}")
 
 
 @router.get("/me")
