@@ -335,6 +335,9 @@ async def get_repo_quests(
             comments_count=iss.comments_count,
             created_at=iss.created_at,
             is_starter=iss.is_starter_friendly,
+            assignees_count=iss.assignees_count,
+            has_linked_pr=iss.has_linked_pr,
+            maintainer_responded=iss.maintainer_responded,
             now=now,
         )
         enriched_issues.append(
@@ -344,6 +347,9 @@ async def get_repo_quests(
                 "html_url": iss.html_url,
                 "labels": labels,
                 "comments_count": iss.comments_count,
+                "assignees_count": iss.assignees_count,
+                "has_linked_pr": iss.has_linked_pr,
+                "maintainer_responded": iss.maintainer_responded,
                 "is_starter_friendly": iss.is_starter_friendly,
                 "difficulty": difficulty,
                 "opportunity_score": opp_score,
@@ -425,6 +431,8 @@ async def get_repo_network(
             "login": c.login,
             "avatar_url": c.avatar_url,
             "role": rc.role,
+            "role_method": rc.role_method,
+            "role_confidence": rc.role_confidence,
             "is_bot": c.is_bot,
             "commits_count": rc.commits_count,
             "prs_opened": rc.prs_opened,

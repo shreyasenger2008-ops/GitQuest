@@ -1,4 +1,7 @@
-"""Transparent repository health scoring, OSS readiness, and anomaly detection."""
+"""Transparent repository health scoring, OSS readiness, and anomaly detection.
+
+Pure analytics module with zero GitHub HTTP or SQLAlchemy persistence dependencies.
+"""
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -92,6 +95,10 @@ def score_issue_opportunity(
     comments_count: int,
     created_at: datetime,
     is_starter: bool,
+    *,
+    assignees_count: int = 0,
+    has_linked_pr: bool = False,
+    maintainer_responded: bool = False,
     now: datetime | None = None,
 ) -> tuple[int, str]:
     """Score an open issue (0-100) for OSS contribution opportunity and explain why."""
@@ -100,32 +107,47 @@ def score_issue_opportunity(
         created_at = created_at.replace(tzinfo=timezone.utc)
     age_days = max((ref_now - created_at).days, 0)
 
-    score = 35
+    score = 40
     reasons: list[str] = []
 
     if is_starter:
-        score += 35
+        score += 30
         reasons.append("starter-labeled")
     elif any("bug" in lbl.lower() or "enhancement" in lbl.lower() for lbl in labels):
-        score += 15
+        score += 12
         reasons.append("clear scope")
 
+    if maintainer_responded:
+        score += 12
+        reasons.append("maintainer replied")
+
+    if assignees_count > 0:
+        score -= 35
+        reasons.append("already assigned")
+
+    if has_linked_pr:
+        score -= 35
+        reasons.append("PR already exists")
+
     if comments_count <= 2:
-        score += 15
+        score += 12
         reasons.append("low contention")
     elif comments_count <= 6:
-        score += 8
+        score += 4
     else:
-        score -= 10
-        reasons.append("high discussion")
+        score -= 15
+        reasons.append("active discussion")
 
     if age_days <= 30:
-        score += 15
+        score += 12
         reasons.append("recent")
     elif age_days <= 90:
-        score += 8
+        score += 5
+    elif age_days > 180 and not maintainer_responded:
+        score -= 22
+        reasons.append("stale")
     elif age_days > 240:
-        score -= 10
+        score -= 12
         reasons.append("older issue")
 
     clamped = max(5, min(100, score))
@@ -251,7 +273,6 @@ def build_weekly_rollups(
         row["commits_count"] + (row["prs_merged"] * 2) for row in ordered
     ]
 
-    # Rolling 12-week z-score anomaly detection for unusual activity spikes.
     for idx, row in enumerate(ordered):
         row["active_contributors"] = len(row.pop("_authors"))
         if idx < 8:
@@ -295,7 +316,7 @@ def compute_health_assessment(
     was_truncated: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Calculate transparent 0-100 Health Score with confidence, OSS readiness, and 4-state status."""
+    """Calculate calibrated 0-100 Health Score with observation counts and 4-state status."""
     ref_now = now or datetime.now(timezone.utc)
     cutoff_90d = ref_now - timedelta(days=90)
     cutoff_180d = ref_now - timedelta(days=180)
@@ -311,13 +332,15 @@ def compute_health_assessment(
     )
     total_weeks_90d = max(len(recent_rollups_90d), 1)
     week_ratio = min(active_weeks_90d / total_weeks_90d, 1.0)
-    release_bonus = 4.0 if (latest_release_at and latest_release_at >= cutoff_180d) else (
-        2.0 if (latest_release_at and latest_release_at >= cutoff_365d) else 1.0
+    release_bonus = (
+        4.0
+        if (latest_release_at and latest_release_at >= cutoff_180d)
+        else (2.0 if (latest_release_at and latest_release_at >= cutoff_365d) else 1.0)
     )
     cadence_score = round(min(20.0, week_ratio * 16.0 + release_bonus), 1)
     cadence_conf = "high" if len(recent_rollups_90d) >= 12 else "medium"
 
-    # 2. External PR Responsiveness (20 pts) + First-Time vs Returning split
+    # 2. External PR Responsiveness (20 pts) — Bayesian shrinkage & small-sample caps
     ext_prs = [p for p in human_prs if p.is_external]
     core_prs = [p for p in human_prs if not p.is_external]
 
@@ -338,10 +361,12 @@ def compute_health_assessment(
 
     ext_closed_or_merged = [p for p in ext_prs if p.merged_at or p.closed_at]
     ext_merged = [p for p in ext_prs if p.merged_at]
-    ext_merge_rate = (
-        len(ext_merged) / len(ext_closed_or_merged)
-        if ext_closed_or_merged
-        else (0.5 if ext_prs else 0.0)
+    ext_closed_n = len(ext_closed_or_merged)
+    ext_raw_merge_rate = len(ext_merged) / ext_closed_n if ext_closed_n > 0 else 0.0
+
+    # Bayesian shrinkage toward neutral 0.5 prior (weight k=5) avoids 2/2 -> 100% inflation
+    ext_smoothed_rate = (
+        (len(ext_merged) + 2.5) / (ext_closed_n + 5.0) if ext_closed_n > 0 else 0.5
     )
 
     ext_response_hours = [
@@ -353,47 +378,85 @@ def compute_health_assessment(
 
     if not ext_prs:
         ext_resp_score = 10.0
-        ext_note = "No external PRs observed in the last 12 months."
+        ext_note = "Insufficient sample (0 external PRs in window)"
         ext_explanation = (
-            "Neutral baseline applied because no external pull requests were opened in the sync window."
+            "Neutral 10/20 baseline applied because 0 external pull requests were opened in the last 12 months."
         )
         ext_conf = "low"
+        ext_data_availability = "insufficient_sample"
     else:
         if median_ext_response_h is None:
-            speed_pts = 5.0
+            if not has_graphql_timing:
+                speed_pts = 7.0
+                ext_data_availability = "timing_unavailable"
+            else:
+                speed_pts = 3.0
+                ext_data_availability = "no_replies_recorded"
         elif median_ext_response_h <= 24:
             speed_pts = 12.0
+            ext_data_availability = "measured"
         elif median_ext_response_h <= 72:
             speed_pts = 9.0
+            ext_data_availability = "measured"
         elif median_ext_response_h <= 168:
             speed_pts = 6.0
+            ext_data_availability = "measured"
+        elif median_ext_response_h <= 336:
+            speed_pts = 3.0
+            ext_data_availability = "measured"
         else:
-            speed_pts = 2.0
-        merge_pts = min(8.0, ext_merge_rate * 10.0)
-        ext_resp_score = round(min(20.0, speed_pts + merge_pts), 1)
-        ext_note = (
-            f"{round(ext_merge_rate * 100)}% external merge rate"
-            + (
-                f", {median_ext_response_h}h median first response"
-                if median_ext_response_h is not None
-                else ""
+            speed_pts = 1.5
+            ext_data_availability = "measured"
+
+        merge_pts = min(8.0, ext_smoothed_rate * 10.0)
+        raw_pillar = round(min(20.0, speed_pts + merge_pts), 1)
+
+        # Confidence-aware caps for small samples and extremely slow review loops
+        if len(ext_prs) < 3:
+            raw_pillar = min(raw_pillar, 14.0)
+        elif len(ext_prs) < 5:
+            raw_pillar = min(raw_pillar, 17.0)
+
+        if median_ext_response_h is not None and median_ext_response_h > 336:
+            raw_pillar = min(raw_pillar, 10.0)
+        elif median_ext_response_h is not None and median_ext_response_h > 168:
+            raw_pillar = min(raw_pillar, 13.5)
+
+        ext_resp_score = raw_pillar
+        rate_obs = (
+            f"{round(ext_raw_merge_rate * 100, 1)}% ({len(ext_merged)}/{ext_closed_n} closed/merged)"
+            if ext_closed_n > 0
+            else f"0 closed/merged ({len(ext_prs)} open)"
+        )
+        reply_obs = (
+            f", {median_ext_response_h}h median 1st reply (n={len(ext_response_hours)})"
+            if median_ext_response_h is not None
+            else (
+                ", review timing unavailable in Public REST mode"
+                if not has_graphql_timing
+                else ", no replies recorded yet"
             )
         )
+        ext_note = f"{rate_obs}{reply_obs}"
         ext_explanation = (
-            f"Evaluated across {len(ext_prs)} external PRs ({len(first_time_prs)} first-time, "
+            f"Sample: {len(ext_prs)} external PRs ({len(first_time_prs)} first-time, "
             f"{len(returning_ext_prs)} returning). "
             + (
-                "Review response times are unavailable in unauthenticated Public Mode."
-                if not has_graphql_timing and median_ext_response_h is None
-                else "Scores combine first-reply latency and merged ratio."
+                "Small-sample smoothing & score cap applied (<5 external PRs)."
+                if len(ext_prs) < 5
+                else (
+                    "Score capped due to slow (>7d) median review latency."
+                    if median_ext_response_h is not None and median_ext_response_h > 168
+                    else "Combines Bayesian-smoothed merge rate and first-reply latency."
+                )
             )
         )
         ext_conf = _confidence_for_sample(len(ext_prs), has_timing=len(ext_response_hours) > 0)
 
-    # 3. Bus Factor & Maintainer Concentration (20 pts)
+    # 3. Bus Factor & Active Maintainer Concentration (20 pts)
     bus_factor = compute_bus_factor(contributor_weights, threshold=0.8)
     maint_pool = [w for w in (maintainer_weights or []) if w > 0]
-    maintainer_bus_factor = compute_bus_factor(maint_pool, threshold=0.8) if maint_pool else bus_factor
+    maintainer_bus_factor = compute_bus_factor(maint_pool, threshold=0.8) if maint_pool else 0
 
     total_contrib_weight = sum(w for w in contributor_weights if w > 0)
     top_maint_share = (
@@ -408,10 +471,16 @@ def compute_health_assessment(
 
     rev_pool = [r for r in (review_counts or []) if r > 0]
     review_conc_pct = (
-        round((max(rev_pool) / sum(rev_pool)) * 100, 1) if rev_pool and sum(rev_pool) > 0 else None
+        round((max(rev_pool) / sum(rev_pool)) * 100, 1)
+        if rev_pool and sum(rev_pool) > 0
+        else None
     )
 
-    effective_bus = min(bus_factor, maintainer_bus_factor) if maint_pool else bus_factor
+    effective_bus = (
+        min(bus_factor, maintainer_bus_factor)
+        if maint_pool
+        else min(bus_factor, 2)  # Historical-only committers cannot earn top active-maintainer marks
+    )
     if effective_bus >= 5:
         bus_score = 20.0
     elif effective_bus == 4:
@@ -425,21 +494,26 @@ def compute_health_assessment(
     else:
         bus_score = 2.0
 
-    # Penalize severe review concentration even when external authors contribute
     if review_conc_pct is not None and review_conc_pct >= 75 and bus_score > 10.0:
         bus_score = round(bus_score - 3.0, 1)
 
-    bus_detail = f"Bus factor {bus_factor} (top maintainer holds {top_maint_share}% of core load)"
+    bus_detail = (
+        f"Bus factor {bus_factor} · {len(maint_pool)} active maintainers (top share {top_maint_share}%)"
+        if maint_pool
+        else f"Bus factor {bus_factor} · 0 active maintainers in window (historical commits only)"
+    )
     bus_explanation = (
-        f"{bus_factor} contributors account for 80% of activity; core maintainer bus factor is "
-        f"{maintainer_bus_factor}."
+        f"{bus_factor} contributors cover 80% of activity; active maintainer bus factor is {maintainer_bus_factor}."
         + (
             f" Single reviewer handles {review_conc_pct}% of PR reviews."
             if review_conc_pct is not None and review_conc_pct >= 50
             else ""
         )
     )
-    bus_conf = _confidence_for_sample(len([w for w in contributor_weights if w > 0]))
+    bus_conf = _confidence_for_sample(
+        len(maint_pool) if maint_pool else len([w for w in contributor_weights if w > 0]),
+        has_timing=has_graphql_timing or len(maint_pool) > 0,
+    )
 
     # 4. Issue Triage Velocity (20 pts)
     recent_issues_90d = [i for i in human_issues if i.created_at >= cutoff_90d]
@@ -447,7 +521,7 @@ def compute_health_assessment(
     if recent_issues_90d:
         issue_close_ratio = len(closed_issues_90d) / len(recent_issues_90d)
     elif open_issues_count <= 15:
-        issue_close_ratio = 0.85  # Clean, small backlog with no flood of unresolved issues
+        issue_close_ratio = 0.85
     else:
         issue_close_ratio = 0.35
 
@@ -458,27 +532,37 @@ def compute_health_assessment(
     ]
     median_issue_response_h = round(median(issue_resp_hours), 1) if issue_resp_hours else None
     if median_issue_response_h is None:
-        issue_speed_pts = 7.0
+        issue_speed_pts = 7.0 if not has_graphql_timing else 4.0
+        triage_data_avail = "timing_unavailable" if not has_graphql_timing else "no_replies_recorded"
     elif median_issue_response_h <= 24:
         issue_speed_pts = 11.0
+        triage_data_avail = "measured"
     elif median_issue_response_h <= 72:
         issue_speed_pts = 8.5
+        triage_data_avail = "measured"
     elif median_issue_response_h <= 168:
         issue_speed_pts = 5.5
+        triage_data_avail = "measured"
     else:
         issue_speed_pts = 2.5
+        triage_data_avail = "measured"
+
     triage_score = round(min(20.0, issue_speed_pts + min(9.0, issue_close_ratio * 10.0)), 1)
     triage_detail = (
-        f"{round(issue_close_ratio * 100)}% of 90-day issues resolved"
+        f"{round(issue_close_ratio * 100)}% resolved ({len(closed_issues_90d)}/{len(recent_issues_90d)} 90d issues)"
         if recent_issues_90d
         else f"Low recent issue volume ({open_issues_count} open)"
     )
     triage_explanation = (
-        f"Measured across {len(human_issues)} issues in the sync window"
+        f"Sample: {len(human_issues)} issues in window"
         + (
-            f" with {median_issue_response_h}h median first response."
+            f", {median_issue_response_h}h median 1st reply (n={len(issue_resp_hours)})."
             if median_issue_response_h is not None
-            else " (comment timing requires GraphQL token)."
+            else (
+                " (comment timing unavailable in Public REST mode)."
+                if not has_graphql_timing
+                else " (no issue replies recorded in sample)."
+            )
         )
     )
     triage_conf = _confidence_for_sample(
@@ -515,14 +599,13 @@ def compute_health_assessment(
     clean_backlog = open_issues_count <= 20 and issue_close_ratio >= 0.6
 
     if (commits_90d + merges_90d) >= 8 or active_weeks_90d >= 4:
-        if slow_responses and ext_merge_rate < 0.25 and len(ext_prs) >= 4:
+        if slow_responses and ext_raw_merge_rate < 0.25 and len(ext_prs) >= 4:
             activity_status = "at_risk"
         else:
             activity_status = "active"
     elif commits_180d == 0 and not recent_release and not clean_backlog and (
         issue_close_ratio < 0.4 or unanswered_ext_prs >= 2 or open_issues_count > 25
     ):
-        # Never classify as abandoned from low commits alone; require backlog/triage decay too.
         activity_status = "abandoned"
     elif clean_backlog or recent_release or (
         median_issue_response_h is not None and median_issue_response_h <= 96
@@ -534,33 +617,33 @@ def compute_health_assessment(
     else:
         activity_status = "at_risk"
 
-    # Overall Confidence Assessment
     sample_signals = len(human_prs) + len(human_issues)
     if not has_graphql_timing:
         overall_conf = "medium" if sample_signals >= 10 else "low"
         conf_reason = (
-            "Public REST mode: PR review edges and first-reply timestamps are limited. "
-            "Add a GitHub token for High confidence."
+            f"Public REST mode (n={len(human_prs)} PRs, {len(human_issues)} issues): "
+            "review edges and reply timestamps unavailable. Add a GitHub token for High confidence."
         )
     elif was_truncated:
         overall_conf = "medium"
         conf_reason = (
             f"Large repository sampled on the most recent {len(prs)} PRs and {len(issues)} issues."
         )
-    elif sample_signals >= 15:
+    elif sample_signals >= 15 and len(ext_prs) >= 3:
         overall_conf = "high"
         conf_reason = (
-            f"Computed from {len(human_prs)} PRs, {len(human_issues)} issues, and GraphQL review timings."
+            f"High-confidence sample ({len(human_prs)} PRs, {len(human_issues)} issues) with GraphQL review timings."
         )
     else:
         overall_conf = "medium" if sample_signals >= 4 else "low"
-        conf_reason = f"Limited activity volume in the last 12 months ({sample_signals} PRs/issues)."
+        conf_reason = (
+            f"Small activity sample in last 12 months ({len(human_prs)} PRs, {len(human_issues)} issues)."
+        )
 
     core_merged = [p for p in core_prs if p.merged_at]
     core_closed_or_merged = [p for p in core_prs if p.merged_at or p.closed_at]
-    core_merge_rate = (
-        len(core_merged) / len(core_closed_or_merged) if core_closed_or_merged else 0.0
-    )
+    core_closed_n = len(core_closed_or_merged)
+    core_merge_rate = len(core_merged) / core_closed_n if core_closed_n > 0 else 0.0
     starter_open_count = sum(
         1 for i in human_issues if i.state.lower() == "open" and i.is_starter_friendly
     )
@@ -570,6 +653,8 @@ def compute_health_assessment(
             "score": cadence_score,
             "max": 20,
             "confidence": cadence_conf,
+            "sample_size": total_weeks_90d,
+            "data_availability": "measured",
             "detail": f"Active in {active_weeks_90d}/{total_weeks_90d} recent weeks",
             "explanation": (
                 "Tracks active commit/merge weeks over the last 90 days plus release recency"
@@ -584,6 +669,8 @@ def compute_health_assessment(
             "score": ext_resp_score,
             "max": 20,
             "confidence": ext_conf,
+            "sample_size": len(ext_prs),
+            "data_availability": ext_data_availability,
             "detail": ext_note,
             "explanation": ext_explanation,
         },
@@ -591,6 +678,8 @@ def compute_health_assessment(
             "score": bus_score,
             "max": 20,
             "confidence": bus_conf,
+            "sample_size": len(maint_pool) or len([w for w in contributor_weights if w > 0]),
+            "data_availability": "measured",
             "detail": bus_detail,
             "explanation": bus_explanation,
         },
@@ -598,6 +687,8 @@ def compute_health_assessment(
             "score": triage_score,
             "max": 20,
             "confidence": triage_conf,
+            "sample_size": len(human_issues),
+            "data_availability": triage_data_avail,
             "detail": triage_detail,
             "explanation": triage_explanation,
         },
@@ -605,6 +696,8 @@ def compute_health_assessment(
             "score": stability_score,
             "max": 20,
             "confidence": stability_conf,
+            "sample_size": len(recent_26w),
+            "data_availability": "measured",
             "detail": f"Consistent activity across {non_zero_26w}/{max(len(recent_26w), 1)} weeks",
             "explanation": (
                 f"Measures week-to-week continuity over the past 26 weeks ({non_zero_26w} active weeks)."
@@ -614,8 +707,10 @@ def compute_health_assessment(
 
     oss_metrics = {
         "external_prs_total": len(ext_prs),
+        "external_prs_closed_or_merged": ext_closed_n,
         "external_prs_merged": len(ext_merged),
-        "external_merge_rate_pct": round(ext_merge_rate * 100, 1),
+        "external_merge_rate_pct": round(ext_raw_merge_rate * 100, 1),
+        "external_merge_smoothed_pct": round(ext_smoothed_rate * 100, 1),
         "first_time_prs_total": len(first_time_prs),
         "first_time_prs_merged": len(first_time_merged),
         "first_time_merge_rate_pct": round(first_time_merge_rate * 100, 1),
@@ -623,13 +718,18 @@ def compute_health_assessment(
         "returning_external_prs_merged": len(returning_merged),
         "returning_external_merge_rate_pct": round(returning_merge_rate * 100, 1),
         "core_prs_total": len(core_prs),
+        "core_prs_closed_or_merged": core_closed_n,
+        "core_prs_merged": len(core_merged),
         "core_merge_rate_pct": round(core_merge_rate * 100, 1),
         "median_external_response_hours": median_ext_response_h,
+        "external_response_sample_n": len(ext_response_hours),
         "median_issue_response_hours": median_issue_response_h,
+        "issue_response_sample_n": len(issue_resp_hours),
         "starter_issues_open": starter_open_count,
         "commits_90d": commits_90d,
         "prs_merged_90d": merges_90d,
         "maintainer_bus_factor": maintainer_bus_factor,
+        "active_maintainers_count": len(maint_pool),
         "top_maintainer_share_pct": top_maint_share,
         "review_concentration_pct": review_conc_pct,
         "health_confidence": {"level": overall_conf, "reason": conf_reason},
@@ -659,14 +759,15 @@ def build_grounded_brief(
     oss = assessment["oss_metrics"]
 
     resp_str = (
-        f"{oss['median_external_response_hours']}h median first review"
+        f"{oss['median_external_response_hours']}h median first review (n={oss.get('external_response_sample_n', 0)})"
         if oss["median_external_response_hours"] is not None
-        else "limited recent review timing data"
+        else "review timing unavailable in Public REST mode"
     )
+    ext_obs = f"{oss['external_prs_merged']}/{oss.get('external_prs_closed_or_merged', oss['external_prs_total'])} closed/merged"
 
     lines = [
-        f"{full_name} ({primary_language or 'Multi-language'}) scores {score}/100 ({status}) with a bus factor of {bus} (top maintainer holds {oss.get('top_maintainer_share_pct', 100)}% of core load).",
-        f"Community PRs see a {oss['external_merge_rate_pct']}% merge rate ({oss.get('first_time_prs_total', 0)} first-time, {oss.get('returning_external_prs_total', 0)} returning) with {resp_str}, and {oss['starter_issues_open']} starter-friendly issues are open.",
+        f"{full_name} ({primary_language or 'Multi-language'}) scores {score}/100 ({status}, {oss['health_confidence']['level']} confidence) with a bus factor of {bus} ({oss.get('active_maintainers_count', 0)} active maintainers detected).",
+        f"External PR merge rate is {oss['external_merge_rate_pct']}% ({ext_obs}; {oss.get('first_time_prs_total', 0)} first-time, {oss.get('returning_external_prs_total', 0)} returning) with {resp_str}, and {oss['starter_issues_open']} starter-friendly issues are open.",
     ]
     if recent_pr_titles:
         sample = "; ".join(recent_pr_titles[:2])

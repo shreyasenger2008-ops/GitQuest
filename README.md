@@ -141,3 +141,43 @@ npm run build
   Pass `--port <other_port>` to `uvicorn` or `vite`, and update `VITE_API_BASE_URL` in `.env` if changing the backend port.
 - **Database schema out of sync after pulling updates (local SQLite):**
   Stop the backend, remove `backend/gitquest.db`, and restart `uvicorn` to recreate and re-seed the showcase database cleanly.
+
+---
+
+## Architecture
+
+GitQuest separates ingestion and scoring into five isolated stages so analytics can be tested and evolved independently of HTTP transport and database persistence:
+
+```text
+GitHubClient (REST / GraphQL)
+  → normalizer.py (Pure dataclasses, maintainer & PR/issue signal extraction)
+  → scoring.py    (Pure 5-pillar health, 4-state status, small-sample shrinkage, Quest ranking)
+  → sync_service  (Atomic SQLAlchemy transaction; failed syncs preserve prior snapshot)
+  → FastAPI API   (/overview, /quests, /network, /compare, /webhooks/github)
+```
+
+---
+
+## Production Deployment
+
+1. **Database & Queue:** Provision **PostgreSQL 16** and **Redis 7** (e.g., via `docker-compose.yml` or managed services).
+2. **Environment Variables:** Set `ENVIRONMENT=production`, a strong `APP_SECRET_KEY` (`>=32` chars; `openssl rand -hex 32`), `TOKEN_ENCRYPTION_KEY`, `DATABASE_URL`, `REDIS_URL`, `USE_ARQ_WORKER=true`, `FRONTEND_URL`, and GitHub OAuth / `GITHUB_FALLBACK_TOKEN` / `GITHUB_WEBHOOK_SECRET`.
+3. **Run Migrations & Start Services:**
+   ```bash
+   cd backend
+   alembic upgrade head
+   uvicorn app.main:app --host 0.0.0.0 --port 8000
+   # Separate worker process:
+   arq app.worker.main.WorkerSettings
+   ```
+4. **Frontend Build:** Run `npm ci && npm run build` inside `frontend/` and serve `frontend/dist/` behind a reverse proxy or static host (e.g., Vercel), routing `/api/*` to the FastAPI origin.
+
+---
+
+## Known Limitations & Design Tradeoffs
+
+- **Unauthenticated Public Mode vs. GraphQL Depth:** Without a `GITHUB_FALLBACK_TOKEN`, GitHub OAuth login, or a session PAT, GitQuest uses GitHub's unauthenticated REST fallback (60 req/hr per IP). REST list endpoints do not return nested PR review edges or issue comment author associations/timestamps, so review networks and first-reply times are marked as *unavailable* (lowering confidence) until a token is provided.
+- **Rolling 12-Month Bounded Window:** Detailed PR, review, and issue analysis is bounded to the last `365` days (`MAX_PRS_PER_SYNC=300`, `MAX_ISSUES_PER_SYNC=250`) to prevent timeouts on massive monorepos. Large repositories exceeding those caps are flagged with `medium` confidence.
+- **Maintainer Role Inference:** Maintainer identification combines explicit GitHub `authorAssociation`, repository ownership, and PR review activity. Contributors with historical commits but no PR/review activity in the 12-month window are labeled `historical_committer` (`low` confidence) rather than active maintainers.
+- **Heuristic Quest Difficulty & Opportunity Scores:** Issue difficulty and opportunity scores are derived from GitHub labels, assignees, linked PRs, comment counts, maintainer replies, and age—not static code complexity analysis.
+- **Docker Stack Not Verified Locally:** `docker-compose.yml` and `alembic` migrations (`001_initial`, `002_maintainer_quest`) are included, while automated tests and local verification were run against SQLite + in-process `asyncio` tasks.

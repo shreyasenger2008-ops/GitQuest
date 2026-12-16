@@ -12,8 +12,10 @@ export interface ConfidenceInfo {
 
 export interface OssMetrics {
   external_prs_total: number;
+  external_prs_closed_or_merged?: number;
   external_prs_merged: number;
   external_merge_rate_pct: number;
+  external_merge_smoothed_pct?: number;
   first_time_prs_total?: number;
   first_time_prs_merged?: number;
   first_time_merge_rate_pct?: number;
@@ -21,13 +23,18 @@ export interface OssMetrics {
   returning_external_prs_merged?: number;
   returning_external_merge_rate_pct?: number;
   core_prs_total: number;
+  core_prs_closed_or_merged?: number;
+  core_prs_merged?: number;
   core_merge_rate_pct: number;
   median_external_response_hours: number | null;
+  external_response_sample_n?: number;
   median_issue_response_hours: number | null;
+  issue_response_sample_n?: number;
   starter_issues_open: number;
   commits_90d: number;
   prs_merged_90d: number;
   maintainer_bus_factor?: number;
+  active_maintainers_count?: number;
   top_maintainer_share_pct?: number;
   review_concentration_pct?: number | null;
   health_confidence?: ConfidenceInfo;
@@ -97,6 +104,9 @@ export interface QuestIssue {
   html_url: string;
   labels: string[];
   comments_count: number;
+  assignees_count?: number;
+  has_linked_pr?: boolean;
+  maintainer_responded?: boolean;
   is_starter_friendly: boolean;
   difficulty?: "starter" | "intermediate" | "advanced";
   opportunity_score?: number;
@@ -126,7 +136,7 @@ export interface RepoQuestsResponse {
 
 export interface NetworkNode {
   id: string;
-  role: "maintainer" | "external";
+  role: "maintainer" | "historical_committer" | "external";
   avatar_url: string | null;
   weight: number;
   reviews_given: number;
@@ -143,7 +153,9 @@ export interface ContributorRow {
   id: string;
   login: string;
   avatar_url: string | null;
-  role: "maintainer" | "external";
+  role: "maintainer" | "historical_committer" | "external";
+  role_method?: string;
+  role_confidence?: "high" | "medium" | "low";
   is_bot: boolean;
   commits_count: number;
   prs_opened: number;

@@ -38,9 +38,50 @@ def test_bot_external_and_difficulty_classification() -> None:
     assert classify_issue_difficulty(["architecture", "rfc"], 12) == "advanced"
 
     now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
-    opp_high, _ = score_issue_opportunity(["good first issue"], 0, now - timedelta(days=3), True, now=now)
-    opp_low, _ = score_issue_opportunity(["bug"], 14, now - timedelta(days=300), False, now=now)
-    assert opp_high > opp_low
+    opp_best, reason_best = score_issue_opportunity(
+        ["good first issue"],
+        0,
+        now - timedelta(days=3),
+        True,
+        assignees_count=0,
+        has_linked_pr=False,
+        maintainer_responded=True,
+        now=now,
+    )
+    opp_assigned, reason_assigned = score_issue_opportunity(
+        ["good first issue"],
+        0,
+        now - timedelta(days=3),
+        True,
+        assignees_count=1,
+        has_linked_pr=False,
+        maintainer_responded=True,
+        now=now,
+    )
+    opp_pr_open, reason_pr = score_issue_opportunity(
+        ["good first issue"],
+        1,
+        now - timedelta(days=3),
+        True,
+        assignees_count=0,
+        has_linked_pr=True,
+        maintainer_responded=True,
+        now=now,
+    )
+    opp_stale, _ = score_issue_opportunity(
+        ["bug"],
+        14,
+        now - timedelta(days=300),
+        False,
+        maintainer_responded=False,
+        now=now,
+    )
+    assert opp_best > opp_assigned
+    assert opp_best > opp_pr_open
+    assert opp_best > opp_stale
+    assert "already assigned" in reason_assigned.lower()
+    assert "pr already exists" in reason_pr.lower()
+    assert "maintainer replied" in reason_best.lower()
 
 
 def test_bus_factor_computation() -> None:
@@ -191,3 +232,105 @@ def test_weekly_rollup_spike_detection() -> None:
     anomalies = [r for r in rollups if r["is_anomaly"]]
     assert len(anomalies) == 1
     assert "above 12-week baseline" in anomalies[0]["anomaly_reason"]
+
+
+def test_small_sample_empty_and_slow_review_calibration() -> None:
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+    rollups = build_weekly_rollups([], [], [], now=now)
+
+    # 1. Empty repository (0 PRs, 0 issues) -> no crashes, low confidence
+    empty = compute_health_assessment(
+        prs=[],
+        issues=[],
+        rollups=rollups,
+        contributor_weights=[],
+        latest_release_at=None,
+        open_issues_count=0,
+        has_graphql_timing=True,
+        now=now,
+    )
+    assert empty["oss_metrics"]["health_confidence"]["level"] == "low"
+    assert empty["health_breakdown"]["external_pr_responsiveness"]["score"] == 10.0
+    assert (
+        empty["health_breakdown"]["external_pr_responsiveness"]["data_availability"]
+        == "insufficient_sample"
+    )
+
+    # 2. Tiny sample (2/2 external PRs merged) -> smoothed and capped <= 14.0, low confidence
+    tiny_prs = [
+        PRRecord(
+            created_at=now - timedelta(days=10 + i),
+            first_response_at=now - timedelta(days=10 + i) + timedelta(hours=4),
+            merged_at=now - timedelta(days=9 + i),
+            closed_at=now - timedelta(days=9 + i),
+            state="merged",
+            is_external=True,
+            is_bot=False,
+            author_login=f"newcomer{i}",
+        )
+        for i in range(2)
+    ]
+    tiny = compute_health_assessment(
+        prs=tiny_prs,
+        issues=[],
+        rollups=rollups,
+        contributor_weights=[10, 10],
+        latest_release_at=now - timedelta(days=5),
+        now=now,
+    )
+    ext_pillar = tiny["health_breakdown"]["external_pr_responsiveness"]
+    assert ext_pillar["confidence"] == "low"
+    assert ext_pillar["score"] <= 14.0
+    assert "(2/2 closed/merged)" in ext_pillar["detail"]
+
+    # 3. High merge rate (8/8 = 100%) but extremely slow reviews (20 days = 480h) -> capped <= 10.0
+    slow_prs = [
+        PRRecord(
+            created_at=now - timedelta(days=40 + i * 5),
+            first_response_at=now - timedelta(days=40 + i * 5) + timedelta(days=20),
+            merged_at=now - timedelta(days=19 + i * 5),
+            closed_at=now - timedelta(days=19 + i * 5),
+            state="merged",
+            is_external=True,
+            is_bot=False,
+            author_login=f"patient{i}",
+        )
+        for i in range(8)
+    ]
+    slow = compute_health_assessment(
+        prs=slow_prs,
+        issues=[],
+        rollups=rollups,
+        contributor_weights=[30, 20],
+        latest_release_at=now - timedelta(days=10),
+        now=now,
+    )
+    slow_pillar = slow["health_breakdown"]["external_pr_responsiveness"]
+    assert slow_pillar["score"] <= 10.0
+    assert "slow" in slow_pillar["explanation"].lower()
+
+    # 4. Public REST mode unavailable timing vs measured poor timing
+    unavail = compute_health_assessment(
+        prs=[
+            PRRecord(
+                created_at=now - timedelta(days=5),
+                first_response_at=None,
+                merged_at=now - timedelta(days=3),
+                closed_at=now - timedelta(days=3),
+                state="merged",
+                is_external=True,
+                is_bot=False,
+                author_login="ext",
+            )
+        ],
+        issues=[],
+        rollups=rollups,
+        contributor_weights=[10],
+        latest_release_at=now - timedelta(days=5),
+        has_graphql_timing=False,
+        now=now,
+    )
+    assert (
+        unavail["health_breakdown"]["external_pr_responsiveness"]["data_availability"]
+        == "timing_unavailable"
+    )

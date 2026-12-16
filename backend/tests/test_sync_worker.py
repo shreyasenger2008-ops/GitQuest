@@ -9,16 +9,25 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.analytics.normalizer import normalize_sync_payload
 from app.core.config import Settings, get_settings
 from app.core.security import create_oauth_state, verify_oauth_state
-from app.db.models import Contributor, PRReview, Repository, SyncJob
+from app.db.models import (
+    Contributor,
+    Issue,
+    PRReview,
+    PullRequest,
+    RepoContributor,
+    Repository,
+    SyncJob,
+)
 from app.db.seed import seed_demo_repositories_if_empty
 from app.db.session import Base, get_db
-from app.github.client import GitHubAPIError
+from app.github.client import GitHubAPIError, GitHubClient
 from app.main import app
 from app.worker import sync_service
 
@@ -315,3 +324,261 @@ async def test_security_hardening_guards(webhook_client: AsyncClient) -> None:
     # 4. Production settings require strong APP_SECRET_KEY
     with pytest.raises(ValueError):
         Settings(environment="production", app_secret_key="short")
+
+
+async def test_failed_sync_preserves_snapshot_and_repeat_sync_has_no_duplicates() -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_maker = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def create_job() -> int:
+        async with session_maker() as s:
+            j = SyncJob(repo_full_name="demo-org/mock-repo", status="queued", stage="Queued")
+            s.add(j)
+            await s.commit()
+            await s.refresh(j)
+            return j.id
+
+    with (
+        patch.object(sync_service, "AsyncSessionLocal", session_maker),
+        patch.object(sync_service, "GitHubClient", _MockGitHubClient),
+    ):
+        job1_id = await create_job()
+        await sync_service.run_repository_sync(job1_id, override_token="test-token")
+        job2_id = await create_job()
+        await sync_service.run_repository_sync(job2_id, override_token="test-token")
+
+    async with session_maker() as s:
+        assert (await s.execute(select(func.count(PullRequest.id)))).scalar() == 2
+        assert (await s.execute(select(func.count(PRReview.id)))).scalar() == 1
+        assert (await s.execute(select(func.count(Issue.id)))).scalar() == 1
+        assert (await s.execute(select(func.count(RepoContributor.id)))).scalar() == 3
+
+    async def failing_persist(*args: Any, **kwargs: Any) -> int:
+        raise RuntimeError("Simulated DB failure during snapshot replacement")
+
+    job3_id = await create_job()
+    with (
+        patch.object(sync_service, "AsyncSessionLocal", session_maker),
+        patch.object(sync_service, "GitHubClient", _MockGitHubClient),
+        patch.object(sync_service, "persist_repository_snapshot", failing_persist),
+    ):
+        await sync_service.run_repository_sync(job3_id, override_token="test-token")
+
+    async with session_maker() as s:
+        job3 = await s.get(SyncJob, job3_id)
+        assert job3 is not None
+        assert job3.status == "failed"
+        assert (await s.execute(select(func.count(PullRequest.id)))).scalar() == 2
+        assert (await s.execute(select(func.count(PRReview.id)))).scalar() == 1
+        assert (await s.execute(select(func.count(Issue.id)))).scalar() == 1
+        assert (await s.execute(select(func.count(RepoContributor.id)))).scalar() == 3
+
+    await engine.dispose()
+
+
+def test_normalizer_maintainer_classification_signals() -> None:
+    now = datetime.now(timezone.utc)
+    bundle = {
+        "repo": {
+            "id": 99,
+            "name": "sample",
+            "full_name": "org-owner/sample",
+            "owner": {"login": "org-owner"},
+            "html_url": "https://github.com/org-owner/sample",
+        },
+        "contributors": [
+            {"id": 1, "login": "historical-legend", "contributions": 500},
+            {"id": 2, "login": "org-owner", "contributions": 20},
+        ],
+    }
+    raw_prs = [
+        {
+            "number": 1,
+            "title": "External PR fixes #10",
+            "url": "https://github.com/org-owner/sample/pull/1",
+            "state": "OPEN",
+            "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
+            "createdAt": (now - timedelta(days=2)).isoformat(),
+            "author": {"login": "newcomer"},
+            "reviews": {
+                "nodes": [
+                    {
+                        "state": "COMMENTED",
+                        "submittedAt": (now - timedelta(days=1)).isoformat(),
+                        "author": {"login": "active-reviewer"},
+                    },
+                    {
+                        "state": "APPROVED",
+                        "submittedAt": now.isoformat(),
+                        "author": {"login": "active-reviewer"},
+                    },
+                ]
+            },
+            "comments": {"nodes": []},
+        },
+        {
+            "number": 2,
+            "title": "Core member PR",
+            "url": "https://github.com/org-owner/sample/pull/2",
+            "state": "MERGED",
+            "authorAssociation": "MEMBER",
+            "createdAt": (now - timedelta(days=4)).isoformat(),
+            "mergedAt": (now - timedelta(days=3)).isoformat(),
+            "author": {"login": "core-member"},
+            "reviews": {"nodes": []},
+            "comments": {"nodes": []},
+        },
+    ]
+    raw_issues = [
+        {
+            "number": 10,
+            "title": "Linked issue",
+            "url": "https://github.com/org-owner/sample/issues/10",
+            "state": "OPEN",
+            "createdAt": (now - timedelta(days=5)).isoformat(),
+            "author": {"login": "newcomer"},
+            "labels": {"nodes": [{"name": "good first issue"}]},
+            "assignees": {"totalCount": 1},
+            "comments": {"totalCount": 0, "nodes": []},
+            "timelineItems": {"nodes": []},
+        }
+    ]
+
+    norm = normalize_sync_payload(
+        bundle=bundle,
+        raw_prs=raw_prs,
+        raw_issues=raw_issues,
+        has_graphql_timing=True,
+        was_truncated=False,
+        now=now,
+    )
+
+    hist = norm.contributors["historical-legend"]
+    assert hist.role == "historical_committer"
+    assert hist.role_confidence == "low"
+
+    rev = norm.contributors["active-reviewer"]
+    assert rev.role == "maintainer"
+    assert rev.role_method == "review_activity"
+    assert rev.role_confidence == "medium"
+
+    mem = norm.contributors["core-member"]
+    assert mem.role == "maintainer"
+    assert mem.role_method == "github_association"
+    assert mem.role_confidence == "high"
+
+    owner = norm.contributors["org-owner"]
+    assert owner.role == "maintainer"
+    assert owner.role_method == "repo_owner"
+
+    assert norm.issues[0].assignees_count == 1
+    assert norm.issues[0].has_linked_pr is True
+
+
+async def test_github_client_pagination_and_rate_limit() -> None:
+    now = datetime.now(timezone.utc)
+    call_count = 0
+
+    def handler(request: Request) -> Response:
+        nonlocal call_count
+        call_count += 1
+        if request.url.path == "/graphql":
+            body = json.loads(request.content.decode("utf-8"))
+            cursor = body["variables"]["cursor"]
+            if cursor is None:
+                return Response(
+                    200,
+                    headers={"X-RateLimit-Remaining": "4900"},
+                    json={
+                        "data": {
+                            "repository": {
+                                "pullRequests": {
+                                    "pageInfo": {"hasNextPage": True, "endCursor": "c2"},
+                                    "nodes": [
+                                        {
+                                            "number": 2,
+                                            "title": "PR 2",
+                                            "url": "https://ex/2",
+                                            "state": "OPEN",
+                                            "authorAssociation": "NONE",
+                                            "createdAt": now.isoformat(),
+                                            "author": {"login": "u2"},
+                                            "reviews": {"nodes": []},
+                                            "comments": {"nodes": []},
+                                        }
+                                    ],
+                                }
+                            }
+                        }
+                    },
+                )
+            return Response(
+                200,
+                headers={"X-RateLimit-Remaining": "10"},
+                json={
+                    "data": {
+                        "repository": {
+                            "pullRequests": {
+                                "pageInfo": {"hasNextPage": True, "endCursor": "c3"},
+                                "nodes": [
+                                    {
+                                        "number": 1,
+                                        "title": "PR 1",
+                                        "url": "https://ex/1",
+                                        "state": "OPEN",
+                                        "authorAssociation": "NONE",
+                                        "createdAt": now.isoformat(),
+                                        "author": {"login": "u1"},
+                                        "reviews": {"nodes": []},
+                                        "comments": {"nodes": []},
+                                    }
+                                ],
+                            }
+                        }
+                    }
+                },
+            )
+        return Response(
+            429,
+            headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1797400000"},
+            json={"message": "API rate limit exceeded"},
+        )
+
+    async with GitHubClient(access_token="tok") as gh:
+        await gh._client.aclose()
+        from httpx import AsyncClient as HttpxClient
+
+        gh._client = HttpxClient(transport=MockTransport(handler))
+        prs = await gh.fetch_pull_requests("o", "r", now - timedelta(days=30), max_items=50)
+        assert len(prs) == 2
+        assert call_count == 2
+        assert gh.last_sync_truncated is True
+
+        with pytest.raises(GitHubAPIError) as exc_info:
+            await gh.get_rest("/repos/o/r")
+        assert exc_info.value.status_code == 429
+        assert "Resets at" in str(exc_info.value)
+
+
+async def test_github_client_follows_301_moved_repo_redirect() -> None:
+    def handler(request: Request) -> Response:
+        if request.url.path == "/repos/old-org/moved-repo":
+            return Response(
+                301,
+                headers={"Location": "https://api.github.com/repos/new-org/moved-repo"},
+                json={"message": "Moved Permanently"},
+            )
+        if request.url.path == "/repos/new-org/moved-repo":
+            return Response(200, json={"full_name": "new-org/moved-repo", "owner": {"login": "new-org"}})
+        return Response(404, json={"message": "Not Found"})
+
+    async with GitHubClient(access_token="tok") as gh:
+        await gh._client.aclose()
+        from httpx import AsyncClient as HttpxClient
+
+        gh._client = HttpxClient(transport=MockTransport(handler), follow_redirects=True)
+        data = await gh.get_rest("/repos/old-org/moved-repo")
+        assert data["full_name"] == "new-org/moved-repo"

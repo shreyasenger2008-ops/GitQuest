@@ -155,6 +155,8 @@ class RepoContributor(Base):
         ForeignKey("contributors.id", ondelete="CASCADE"), index=True
     )
     role: Mapped[str] = mapped_column(String(30), default="external")
+    role_method: Mapped[str] = mapped_column(String(40), default="external_pr")
+    role_confidence: Mapped[str] = mapped_column(String(20), default="medium")
     commits_count: Mapped[int] = mapped_column(Integer, default=0)
     prs_opened: Mapped[int] = mapped_column(Integer, default=0)
     prs_merged: Mapped[int] = mapped_column(Integer, default=0)
@@ -250,6 +252,9 @@ class Issue(Base):
     html_url: Mapped[str] = mapped_column(String(500))
     labels_json: Mapped[list[str]] = mapped_column(JSON, default=list)
     comments_count: Mapped[int] = mapped_column(Integer, default=0)
+    assignees_count: Mapped[int] = mapped_column(Integer, default=0)
+    has_linked_pr: Mapped[bool] = mapped_column(Boolean, default=False)
+    maintainer_responded: Mapped[bool] = mapped_column(Boolean, default=False)
     is_starter_friendly: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     first_response_at: Mapped[datetime | None] = mapped_column(

@@ -231,12 +231,21 @@ export function RepoDashboardPage() {
           <div className="text-xs text-slate-500">External PR Merge Rate</div>
           <div className="mt-1 font-mono text-2xl font-semibold text-slate-900">
             {oss?.external_merge_rate_pct ?? 0}%
+            <span className="ml-1.5 text-xs font-normal text-slate-500">
+              ({oss?.external_prs_merged ?? 0}/
+              {oss?.external_prs_closed_or_merged ?? oss?.external_prs_total ?? 0})
+            </span>
           </div>
         </div>
         <div>
           <div className="text-xs text-slate-500">Median 1st PR Reply</div>
           <div className="mt-1 font-mono text-2xl font-semibold text-slate-900">
             {formatHours(oss?.median_external_response_hours ?? null)}
+            {oss?.external_response_sample_n ? (
+              <span className="ml-1.5 text-xs font-normal text-slate-500">
+                (n={oss.external_response_sample_n})
+              </span>
+            ) : null}
           </div>
         </div>
         <div>
@@ -582,7 +591,7 @@ export function RepoDashboardPage() {
                     <thead>
                       <tr className="border-b border-[var(--border-hairline)] text-slate-500">
                         <th className="pb-2 font-medium">Contributor</th>
-                        <th className="pb-2 font-medium">Role</th>
+                        <th className="pb-2 font-medium">Role &amp; Evidence</th>
                         <th className="pb-2 text-right font-medium">Commits</th>
                         <th className="pb-2 text-right font-medium">PRs Merged</th>
                         <th className="pb-2 text-right font-medium">Reviews Given</th>
@@ -594,7 +603,16 @@ export function RepoDashboardPage() {
                           <td className="py-2.5 font-mono font-medium text-slate-900">
                             @{c.login}
                           </td>
-                          <td className="py-2.5 capitalize text-slate-600">{c.role}</td>
+                          <td className="py-2.5">
+                            <span className="capitalize text-slate-700">
+                              {c.role.replace("_", " ")}
+                            </span>
+                            {c.role_method && (
+                              <span className="ml-1.5 font-mono text-[10px] text-slate-400">
+                                ({c.role_method.replace(/_/g, " ")} · {c.role_confidence ?? "med"})
+                              </span>
+                            )}
+                          </td>
                           <td className="py-2.5 text-right font-mono text-slate-800">
                             {c.commits_count}
                           </td>
@@ -652,6 +670,21 @@ function IssueQuestList({ issues }: { issues: QuestIssue[] }) {
               >
                 {diff}
               </span>
+              {iss.assignees_count !== undefined && iss.assignees_count > 0 && (
+                <span className="rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                  Assigned
+                </span>
+              )}
+              {iss.has_linked_pr && (
+                <span className="rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                  PR Open
+                </span>
+              )}
+              {iss.maintainer_responded && (
+                <span className="rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800">
+                  Maintainer Replied
+                </span>
+              )}
               {iss.labels.slice(0, 3).map((lbl) => (
                 <span
                   key={lbl}

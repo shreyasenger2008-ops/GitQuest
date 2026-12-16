@@ -91,12 +91,34 @@ query($owner: String!, $name: String!, $cursor: String) {
             name
           }
         }
-        comments(first: 3) {
+        assignees(first: 3) {
+          totalCount
+        }
+        comments(first: 5) {
           totalCount
           nodes {
             createdAt
+            authorAssociation
             author {
               login
+            }
+          }
+        }
+        timelineItems(first: 10, itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT]) {
+          nodes {
+            __typename
+            ... on CrossReferencedEvent {
+              source {
+                __typename
+                ... on PullRequest {
+                  state
+                }
+              }
+            }
+            ... on ConnectedEvent {
+              subject {
+                __typename
+              }
             }
           }
         }
@@ -144,7 +166,11 @@ class GitHubClient:
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        self._client = httpx.AsyncClient(headers=headers, timeout=25.0)
+        self._client = httpx.AsyncClient(
+            headers=headers,
+            timeout=25.0,
+            follow_redirects=True,
+        )
 
     async def __aenter__(self) -> "GitHubClient":
         return self
@@ -455,7 +481,12 @@ class GitHubClient:
                         "labels": {
                             "nodes": [{"name": lbl["name"]} for lbl in (item.get("labels") or [])]
                         },
+                        "assignees": {
+                            "totalCount": len(item.get("assignees") or [])
+                            or (1 if item.get("assignee") else 0)
+                        },
                         "comments": {"totalCount": item.get("comments", 0), "nodes": []},
+                        "timelineItems": {"nodes": []},
                     }
                 )
                 if len(normalized) >= max_items:
