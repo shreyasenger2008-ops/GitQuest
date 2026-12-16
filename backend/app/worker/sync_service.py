@@ -129,6 +129,8 @@ async def compute_sync_analytics(normalized: NormalizedSyncBundle) -> tuple[list
         open_issues_count=normalized.repo_meta.open_issues_count,
         has_graphql_timing=normalized.has_graphql_timing,
         was_truncated=normalized.was_truncated,
+        is_archived=normalized.repo_meta.is_archived,
+        pushed_at=normalized.repo_meta.pushed_at,
     )
     assessment["oss_metrics"]["evidence_links"] = normalized.evidence_links
 
@@ -258,6 +260,7 @@ async def persist_repository_snapshot(
                     changed_files=npr.changed_files,
                     created_at=npr.created_at,
                     first_response_at=npr.first_response_at,
+                    first_maintainer_response_at=npr.first_maintainer_response_at,
                     merged_at=npr.merged_at,
                     closed_at=npr.closed_at,
                 )
@@ -297,6 +300,7 @@ async def persist_repository_snapshot(
                         is_starter_friendly=niss.is_starter_friendly,
                         created_at=niss.created_at,
                         first_response_at=niss.first_response_at,
+                        first_maintainer_response_at=niss.first_maintainer_response_at,
                         closed_at=niss.closed_at,
                     )
                 )

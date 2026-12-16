@@ -388,6 +388,14 @@ async def get_repo_quests(
                 if pr.first_response_at
                 else None
             ),
+            "maintainer_response_hours": (
+                round(
+                    (pr.first_maintainer_response_at - pr.created_at).total_seconds() / 3600.0,
+                    1,
+                )
+                if pr.first_maintainer_response_at
+                else None
+            ),
         }
         for pr in pr_res.scalars().all()
     ]

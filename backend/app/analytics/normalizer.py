@@ -18,8 +18,6 @@ from app.analytics.scoring import (
     is_starter_friendly_labels,
 )
 
-ISSUE_REF_RE = re.compile(r"(?:^|\s|#)(\d+)(?:\b)")
-
 
 def _parse_iso_dt(value: str | None) -> datetime | None:
     if not value:
@@ -49,6 +47,29 @@ def _first_non_author_timestamp(
     return min(timestamps) if timestamps else None
 
 
+def _first_maintainer_timestamp(
+    events: list[tuple[str | None, str, datetime]],
+    author_login: str | None,
+    contributors: dict[str, "NormalizedContributor"],
+) -> datetime | None:
+    """Return earliest timestamp from an actor verified as a repository maintainer."""
+    timestamps: list[datetime] = []
+    for actor, assoc, ts in events:
+        if actor and author_login and actor.lower() == author_login.lower():
+            continue
+        if is_bot_login(actor):
+            continue
+        is_assoc_maint = assoc.upper() in MAINTAINER_ASSOCIATIONS
+        is_role_maint = (
+            bool(actor)
+            and actor.lower() in contributors
+            and contributors[actor.lower()].role == "maintainer"
+        )
+        if is_assoc_maint or is_role_maint:
+            timestamps.append(ts)
+    return min(timestamps) if timestamps else None
+
+
 @dataclass
 class NormalizedRepoMeta:
     """Normalized repository metadata."""
@@ -70,6 +91,8 @@ class NormalizedRepoMeta:
     languages: dict[str, int]
     latest_release_tag: str | None
     latest_release_at: datetime | None
+    is_archived: bool = False
+    pushed_at: datetime | None = None
 
 
 @dataclass
@@ -117,6 +140,7 @@ class NormalizedPR:
     changed_files: int
     created_at: datetime
     first_response_at: datetime | None
+    first_maintainer_response_at: datetime | None
     merged_at: datetime | None
     closed_at: datetime | None
     reviews: list[NormalizedReview] = field(default_factory=list)
@@ -139,6 +163,7 @@ class NormalizedIssue:
     is_starter_friendly: bool
     created_at: datetime
     first_response_at: datetime | None
+    first_maintainer_response_at: datetime | None
     closed_at: datetime | None
 
 
@@ -207,6 +232,7 @@ def _extract_linked_pr_numbers(raw_prs: list[dict[str, Any]]) -> set[int]:
 
 
 def _issue_has_linked_pr(raw_issue: dict[str, Any], title_referenced_nums: set[int]) -> bool:
+    """Return True only when an open/merged PullRequest is explicitly linked to the issue."""
     if int(raw_issue["number"]) in title_referenced_nums:
         return True
     timeline_nodes = (raw_issue.get("timelineItems") or {}).get("nodes") or []
@@ -214,11 +240,16 @@ def _issue_has_linked_pr(raw_issue: dict[str, Any], title_referenced_nums: set[i
         typename = node.get("__typename")
         if typename == "ConnectedEvent":
             subj = node.get("subject") or {}
-            if subj.get("__typename") == "PullRequest" or subj:
-                return True
+            if subj.get("__typename") == "PullRequest":
+                pr_state = subj.get("state")
+                if pr_state is None or str(pr_state).upper() in {"OPEN", "MERGED"}:
+                    return True
         if typename == "CrossReferencedEvent":
             src = node.get("source") or {}
-            if src.get("__typename") == "PullRequest" and src.get("state") in {"OPEN", "MERGED"}:
+            if src.get("__typename") == "PullRequest" and str(src.get("state", "")).upper() in {
+                "OPEN",
+                "MERGED",
+            }:
                 return True
     return False
 
@@ -257,6 +288,8 @@ def normalize_sync_payload(
         latest_release_at=(
             _parse_iso_dt(latest_rel.get("published_at")) if latest_rel else None
         ),
+        is_archived=bool(repo_raw.get("archived", False)),
+        pushed_at=_parse_iso_dt(repo_raw.get("pushed_at")),
     )
 
     contributors: dict[str, NormalizedContributor] = {}
@@ -294,8 +327,7 @@ def normalize_sync_payload(
         )
         c.commits_count = int(rc.get("contributions", 0))
 
-    pull_requests: list[NormalizedPR] = []
-    pr_records: list[PRRecord] = []
+    staged_prs: list[tuple[NormalizedPR, list[tuple[str | None, str, datetime]]]] = []
     recent_merged_titles: list[str] = []
     evidence_links: list[dict[str, Any]] = []
 
@@ -322,25 +354,44 @@ def normalize_sync_payload(
         candidates = [t for t in (first_rev, first_cmt) if t is not None]
         first_resp = min(candidates) if candidates else None
 
+        response_events: list[tuple[str | None, str, datetime]] = []
         norm_reviews: list[NormalizedReview] = []
+
         for rev in review_nodes:
             rev_author = rev.get("author") or {}
             rev_login = rev_author.get("login")
-            if not rev_login:
-                continue
-            rev_c = get_or_add_contrib(rev_login, avatar_url=rev_author.get("avatarUrl"))
+            rev_assoc = str(rev.get("authorAssociation", "") or "").upper()
             sub_at = _parse_iso_dt(rev.get("submittedAt")) or created_at
-            norm_reviews.append(
-                NormalizedReview(
-                    reviewer_login=rev_c.login,
-                    state=str(rev.get("state", "COMMENTED")),
-                    submitted_at=sub_at,
+            if rev_login:
+                rev_c = get_or_add_contrib(rev_login, avatar_url=rev_author.get("avatarUrl"))
+                if rev_assoc:
+                    rev_c._associations.add(rev_assoc)
+                norm_reviews.append(
+                    NormalizedReview(
+                        reviewer_login=rev_c.login,
+                        state=str(rev.get("state", "COMMENTED")),
+                        submitted_at=sub_at,
+                    )
                 )
-            )
-            if not rev_c.is_bot and (not author_obj or rev_c.login.lower() != author_obj.login.lower()):
-                rev_c.reviews_given += 1
-                if not rev_c.last_active_at or sub_at > rev_c.last_active_at:
-                    rev_c.last_active_at = sub_at
+                if not rev_c.is_bot and (
+                    not author_obj or rev_c.login.lower() != author_obj.login.lower()
+                ):
+                    rev_c.reviews_given += 1
+                    if not rev_c.last_active_at or sub_at > rev_c.last_active_at:
+                        rev_c.last_active_at = sub_at
+                response_events.append((rev_c.login, rev_assoc, sub_at))
+            else:
+                response_events.append((None, rev_assoc, sub_at))
+
+        for cmt in comment_nodes:
+            cmt_actor = (cmt.get("author") or {}).get("login")
+            cmt_assoc = str(cmt.get("authorAssociation", "") or "").upper()
+            cmt_ts = _parse_iso_dt(cmt.get("createdAt"))
+            if cmt_ts:
+                if cmt_actor and cmt_assoc in MAINTAINER_ASSOCIATIONS:
+                    cmt_c = get_or_add_contrib(cmt_actor)
+                    cmt_c._associations.add(cmt_assoc)
+                response_events.append((cmt_actor, cmt_assoc, cmt_ts))
 
         state_str = str(raw_pr.get("state", "OPEN")).lower()
         title_str = str(raw_pr.get("title", ""))[:500]
@@ -364,45 +415,63 @@ def normalize_sync_payload(
                     {"kind": "pr", "number": pr_num, "title": title_str, "url": url_str}
                 )
 
-        pull_requests.append(
-            NormalizedPR(
-                github_number=pr_num,
-                author_login=author_obj.login if author_obj else None,
-                author_association=assoc,
-                is_external=is_ext,
-                state=state_str,
-                title=title_str,
-                html_url=url_str,
-                additions=int(raw_pr.get("additions", 0) or 0),
-                deletions=int(raw_pr.get("deletions", 0) or 0),
-                changed_files=int(raw_pr.get("changedFiles", 0) or 0),
-                created_at=created_at,
-                first_response_at=first_resp,
-                merged_at=merged_at,
-                closed_at=closed_at,
-                reviews=norm_reviews,
-            )
-        )
-        pr_records.append(
-            PRRecord(
-                created_at=created_at,
-                first_response_at=first_resp,
-                merged_at=merged_at,
-                closed_at=closed_at,
-                state=state_str,
-                is_external=is_ext,
-                is_bot=author_obj.is_bot if author_obj else False,
-                author_login=author_obj.login if author_obj else None,
-                author_association=assoc,
+        staged_prs.append(
+            (
+                NormalizedPR(
+                    github_number=pr_num,
+                    author_login=author_obj.login if author_obj else None,
+                    author_association=assoc,
+                    is_external=is_ext,
+                    state=state_str,
+                    title=title_str,
+                    html_url=url_str,
+                    additions=int(raw_pr.get("additions", 0) or 0),
+                    deletions=int(raw_pr.get("deletions", 0) or 0),
+                    changed_files=int(raw_pr.get("changedFiles", 0) or 0),
+                    created_at=created_at,
+                    first_response_at=first_resp,
+                    first_maintainer_response_at=None,
+                    merged_at=merged_at,
+                    closed_at=closed_at,
+                    reviews=norm_reviews,
+                ),
+                response_events,
             )
         )
 
-    # Finalize contributor role classification using full PR/review/ownership signals
+    # Finalize contributor role classification BEFORE evaluating maintainer response timestamps
     for c in contributors.values():
         role, method, conf = _classify_contributor_role(c, repo_meta.owner)
         c.role = role
         c.role_method = method
         c.role_confidence = conf
+
+    pull_requests: list[NormalizedPR] = []
+    pr_records: list[PRRecord] = []
+    for npr, resp_events in staged_prs:
+        maint_ts = _first_maintainer_timestamp(resp_events, npr.author_login, contributors)
+        npr.first_maintainer_response_at = maint_ts
+        pull_requests.append(npr)
+
+        author_bot = (
+            contributors[npr.author_login.lower()].is_bot
+            if npr.author_login and npr.author_login.lower() in contributors
+            else False
+        )
+        pr_records.append(
+            PRRecord(
+                created_at=npr.created_at,
+                first_response_at=npr.first_response_at,
+                first_maintainer_response_at=maint_ts,
+                merged_at=npr.merged_at,
+                closed_at=npr.closed_at,
+                state=npr.state,
+                is_external=npr.is_external,
+                is_bot=author_bot,
+                author_login=npr.author_login,
+                author_association=npr.author_association,
+            )
+        )
 
     title_referenced_nums = _extract_linked_pr_numbers(raw_prs)
     issues: list[NormalizedIssue] = []
@@ -428,20 +497,21 @@ def normalize_sync_payload(
         cmt_conn = raw_issue.get("comments") or {}
         cmt_nodes = cmt_conn.get("nodes") or []
         first_resp = _first_non_author_timestamp(cmt_nodes, author_login, "createdAt")
+
+        issue_events: list[tuple[str | None, str, datetime]] = []
+        for cmt in cmt_nodes:
+            actor = (cmt.get("author") or {}).get("login")
+            assoc = str(cmt.get("authorAssociation", "") or "").upper()
+            ts = _parse_iso_dt(cmt.get("createdAt"))
+            if ts:
+                issue_events.append((actor, assoc, ts))
+
+        first_maint_resp = _first_maintainer_timestamp(issue_events, author_login, contributors)
+        maintainer_responded = first_maint_resp is not None
+
         state_str = str(raw_issue.get("state", "OPEN")).lower()
         assignees_count = int(((raw_issue.get("assignees") or {}).get("totalCount")) or 0)
         has_linked_pr = _issue_has_linked_pr(raw_issue, title_referenced_nums)
-
-        maintainer_responded = False
-        for cmt in cmt_nodes:
-            actor = (cmt.get("author") or {}).get("login")
-            assoc = str(cmt.get("authorAssociation", "")).upper()
-            if assoc in MAINTAINER_ASSOCIATIONS:
-                maintainer_responded = True
-                break
-            if actor and actor.lower() in contributors and contributors[actor.lower()].role == "maintainer":
-                maintainer_responded = True
-                break
 
         iss_num = int(raw_issue["number"])
         iss_title = str(raw_issue.get("title", ""))[:500]
@@ -469,6 +539,7 @@ def normalize_sync_payload(
                 is_starter_friendly=starter,
                 created_at=created_at,
                 first_response_at=first_resp,
+                first_maintainer_response_at=first_maint_resp,
                 closed_at=closed_at,
             )
         )
@@ -476,6 +547,7 @@ def normalize_sync_payload(
             IssueRecord(
                 created_at=created_at,
                 first_response_at=first_resp,
+                first_maintainer_response_at=first_maint_resp,
                 closed_at=closed_at,
                 state=state_str,
                 is_starter_friendly=starter,

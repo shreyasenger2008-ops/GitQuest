@@ -318,6 +318,7 @@ async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
                 changed_files=rng.randint(1, 9),
                 created_at=created_at,
                 first_response_at=first_resp,
+                first_maintainer_response_at=first_resp,
                 merged_at=merged_at,
                 closed_at=closed_at,
             )
@@ -356,6 +357,7 @@ async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
                 PRRecord(
                     created_at=created_at,
                     first_response_at=first_resp,
+                    first_maintainer_response_at=first_resp,
                     merged_at=merged_at,
                     closed_at=closed_at,
                     state=state,
@@ -409,6 +411,7 @@ async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
                     is_starter_friendly=is_starter,
                     created_at=created_at,
                     first_response_at=first_resp,
+                    first_maintainer_response_at=first_resp,
                     closed_at=closed_at,
                 )
             )
@@ -420,6 +423,7 @@ async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
                 IssueRecord(
                     created_at=created_at,
                     first_response_at=first_resp,
+                    first_maintainer_response_at=first_resp,
                     closed_at=closed_at,
                     state="open" if is_open else "closed",
                     is_starter_friendly=is_starter,

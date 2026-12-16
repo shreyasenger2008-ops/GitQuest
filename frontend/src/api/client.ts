@@ -28,8 +28,12 @@ export interface OssMetrics {
   core_merge_rate_pct: number;
   median_external_response_hours: number | null;
   external_response_sample_n?: number;
+  median_external_maintainer_response_hours?: number | null;
+  external_maintainer_response_sample_n?: number;
   median_issue_response_hours: number | null;
   issue_response_sample_n?: number;
+  median_issue_maintainer_response_hours?: number | null;
+  issue_maintainer_response_sample_n?: number;
   starter_issues_open: number;
   commits_90d: number;
   prs_merged_90d: number;
@@ -122,6 +126,7 @@ export interface ExternalPRItem {
   created_at: string;
   merged_at: string | null;
   response_hours: number | null;
+  maintainer_response_hours?: number | null;
 }
 
 export interface RepoQuestsResponse {

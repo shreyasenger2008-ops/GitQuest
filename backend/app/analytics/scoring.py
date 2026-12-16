@@ -184,6 +184,7 @@ class PRRecord:
     is_bot: bool
     author_login: str | None
     author_association: str = "NONE"
+    first_maintainer_response_at: datetime | None = None
 
 
 @dataclass
@@ -196,6 +197,7 @@ class IssueRecord:
     state: str
     is_starter_friendly: bool
     is_bot: bool
+    first_maintainer_response_at: datetime | None = None
 
 
 def _week_start(dt: datetime) -> date:
@@ -314,6 +316,8 @@ def compute_health_assessment(
     open_issues_count: int = 0,
     has_graphql_timing: bool = True,
     was_truncated: bool = False,
+    is_archived: bool = False,
+    pushed_at: datetime | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Calculate calibrated 0-100 Health Score with observation counts and 4-state status."""
@@ -376,6 +380,21 @@ def compute_health_assessment(
     ]
     median_ext_response_h = round(median(ext_response_hours), 1) if ext_response_hours else None
 
+    ext_maint_response_hours = [
+        max((p.first_maintainer_response_at - p.created_at).total_seconds() / 3600.0, 0.1)
+        for p in ext_prs
+        if p.first_maintainer_response_at
+    ]
+    median_ext_maint_response_h = (
+        round(median(ext_maint_response_hours), 1) if ext_maint_response_hours else None
+    )
+    # Score maintainer responsiveness using maintainer-specific timing when available
+    effective_ext_resp_h = (
+        median_ext_maint_response_h
+        if median_ext_maint_response_h is not None
+        else median_ext_response_h
+    )
+
     if not ext_prs:
         ext_resp_score = 10.0
         ext_note = "Insufficient sample (0 external PRs in window)"
@@ -385,23 +404,23 @@ def compute_health_assessment(
         ext_conf = "low"
         ext_data_availability = "insufficient_sample"
     else:
-        if median_ext_response_h is None:
+        if effective_ext_resp_h is None:
             if not has_graphql_timing:
                 speed_pts = 7.0
                 ext_data_availability = "timing_unavailable"
             else:
                 speed_pts = 3.0
                 ext_data_availability = "no_replies_recorded"
-        elif median_ext_response_h <= 24:
+        elif effective_ext_resp_h <= 24:
             speed_pts = 12.0
             ext_data_availability = "measured"
-        elif median_ext_response_h <= 72:
+        elif effective_ext_resp_h <= 72:
             speed_pts = 9.0
             ext_data_availability = "measured"
-        elif median_ext_response_h <= 168:
+        elif effective_ext_resp_h <= 168:
             speed_pts = 6.0
             ext_data_availability = "measured"
-        elif median_ext_response_h <= 336:
+        elif effective_ext_resp_h <= 336:
             speed_pts = 3.0
             ext_data_availability = "measured"
         else:
@@ -417,9 +436,9 @@ def compute_health_assessment(
         elif len(ext_prs) < 5:
             raw_pillar = min(raw_pillar, 17.0)
 
-        if median_ext_response_h is not None and median_ext_response_h > 336:
+        if effective_ext_resp_h is not None and effective_ext_resp_h > 336:
             raw_pillar = min(raw_pillar, 10.0)
-        elif median_ext_response_h is not None and median_ext_response_h > 168:
+        elif effective_ext_resp_h is not None and effective_ext_resp_h > 168:
             raw_pillar = min(raw_pillar, 13.5)
 
         ext_resp_score = raw_pillar
@@ -428,15 +447,14 @@ def compute_health_assessment(
             if ext_closed_n > 0
             else f"0 closed/merged ({len(ext_prs)} open)"
         )
-        reply_obs = (
-            f", {median_ext_response_h}h median 1st reply (n={len(ext_response_hours)})"
-            if median_ext_response_h is not None
-            else (
-                ", review timing unavailable in Public REST mode"
-                if not has_graphql_timing
-                else ", no replies recorded yet"
-            )
-        )
+        if median_ext_maint_response_h is not None:
+            reply_obs = f", {median_ext_maint_response_h}h median maintainer reply (n={len(ext_maint_response_hours)})"
+        elif median_ext_response_h is not None:
+            reply_obs = f", {median_ext_response_h}h median human reply (no maintainer timing, n={len(ext_response_hours)})"
+        elif not has_graphql_timing:
+            reply_obs = ", review timing unavailable in Public REST mode"
+        else:
+            reply_obs = ", no replies recorded yet"
         ext_note = f"{rate_obs}{reply_obs}"
         ext_explanation = (
             f"Sample: {len(ext_prs)} external PRs ({len(first_time_prs)} first-time, "
@@ -445,13 +463,16 @@ def compute_health_assessment(
                 "Small-sample smoothing & score cap applied (<5 external PRs)."
                 if len(ext_prs) < 5
                 else (
-                    "Score capped due to slow (>7d) median review latency."
-                    if median_ext_response_h is not None and median_ext_response_h > 168
-                    else "Combines Bayesian-smoothed merge rate and first-reply latency."
+                    "Score capped due to slow (>7d) median maintainer response latency."
+                    if effective_ext_resp_h is not None and effective_ext_resp_h > 168
+                    else "Combines Bayesian-smoothed merge rate and first maintainer response latency."
                 )
             )
         )
-        ext_conf = _confidence_for_sample(len(ext_prs), has_timing=len(ext_response_hours) > 0)
+        ext_conf = _confidence_for_sample(
+            len(ext_prs),
+            has_timing=len(ext_maint_response_hours) > 0 or len(ext_response_hours) > 0,
+        )
 
     # 3. Bus Factor & Active Maintainer Concentration (20 pts)
     bus_factor = compute_bus_factor(contributor_weights, threshold=0.8)
@@ -531,16 +552,31 @@ def compute_health_assessment(
         if i.first_response_at
     ]
     median_issue_response_h = round(median(issue_resp_hours), 1) if issue_resp_hours else None
-    if median_issue_response_h is None:
+
+    issue_maint_resp_hours = [
+        max((i.first_maintainer_response_at - i.created_at).total_seconds() / 3600.0, 0.1)
+        for i in human_issues
+        if i.first_maintainer_response_at
+    ]
+    median_issue_maint_response_h = (
+        round(median(issue_maint_resp_hours), 1) if issue_maint_resp_hours else None
+    )
+    effective_issue_resp_h = (
+        median_issue_maint_response_h
+        if median_issue_maint_response_h is not None
+        else median_issue_response_h
+    )
+
+    if effective_issue_resp_h is None:
         issue_speed_pts = 7.0 if not has_graphql_timing else 4.0
         triage_data_avail = "timing_unavailable" if not has_graphql_timing else "no_replies_recorded"
-    elif median_issue_response_h <= 24:
+    elif effective_issue_resp_h <= 24:
         issue_speed_pts = 11.0
         triage_data_avail = "measured"
-    elif median_issue_response_h <= 72:
+    elif effective_issue_resp_h <= 72:
         issue_speed_pts = 8.5
         triage_data_avail = "measured"
-    elif median_issue_response_h <= 168:
+    elif effective_issue_resp_h <= 168:
         issue_speed_pts = 5.5
         triage_data_avail = "measured"
     else:
@@ -556,12 +592,16 @@ def compute_health_assessment(
     triage_explanation = (
         f"Sample: {len(human_issues)} issues in window"
         + (
-            f", {median_issue_response_h}h median 1st reply (n={len(issue_resp_hours)})."
-            if median_issue_response_h is not None
+            f", {median_issue_maint_response_h}h median maintainer reply (n={len(issue_maint_resp_hours)})."
+            if median_issue_maint_response_h is not None
             else (
-                " (comment timing unavailable in Public REST mode)."
-                if not has_graphql_timing
-                else " (no issue replies recorded in sample)."
+                f", {median_issue_response_h}h median human reply (n={len(issue_resp_hours)})."
+                if median_issue_response_h is not None
+                else (
+                    " (comment timing unavailable in Public REST mode)."
+                    if not has_graphql_timing
+                    else " (no issue replies recorded in sample)."
+                )
             )
         )
     )
@@ -589,26 +629,34 @@ def compute_health_assessment(
         if r["week_start"] >= cutoff_180d.date()
     )
     unanswered_ext_prs = sum(
-        1 for p in ext_prs if p.state == "open" and p.first_response_at is None
+        1
+        for p in ext_prs
+        if p.state == "open"
+        and p.first_maintainer_response_at is None
+        and p.first_response_at is None
     )
     slow_responses = (
-        median_ext_response_h is not None and median_ext_response_h > 168
-    ) or (median_issue_response_h is not None and median_issue_response_h > 168)
+        effective_ext_resp_h is not None and effective_ext_resp_h > 168
+    ) or (effective_issue_resp_h is not None and effective_issue_resp_h > 168)
 
     recent_release = latest_release_at is not None and latest_release_at >= cutoff_365d
     clean_backlog = open_issues_count <= 20 and issue_close_ratio >= 0.6
+    stale_push = pushed_at is not None and pushed_at < cutoff_365d
 
-    if (commits_90d + merges_90d) >= 8 or active_weeks_90d >= 4:
+    if is_archived:
+        activity_status = "abandoned"
+    elif (commits_90d + merges_90d) >= 8 or active_weeks_90d >= 4:
         if slow_responses and ext_raw_merge_rate < 0.25 and len(ext_prs) >= 4:
             activity_status = "at_risk"
         else:
             activity_status = "active"
-    elif commits_180d == 0 and not recent_release and not clean_backlog and (
-        issue_close_ratio < 0.4 or unanswered_ext_prs >= 2 or open_issues_count > 25
+    elif commits_180d == 0 and not recent_release and (
+        stale_push
+        or (not clean_backlog and (issue_close_ratio < 0.4 or unanswered_ext_prs >= 2 or open_issues_count > 25))
     ):
         activity_status = "abandoned"
     elif clean_backlog or recent_release or (
-        median_issue_response_h is not None and median_issue_response_h <= 96
+        effective_issue_resp_h is not None and effective_issue_resp_h <= 96
     ):
         if unanswered_ext_prs >= 3 or (bus_factor <= 1 and slow_responses):
             activity_status = "at_risk"
@@ -723,8 +771,12 @@ def compute_health_assessment(
         "core_merge_rate_pct": round(core_merge_rate * 100, 1),
         "median_external_response_hours": median_ext_response_h,
         "external_response_sample_n": len(ext_response_hours),
+        "median_external_maintainer_response_hours": median_ext_maint_response_h,
+        "external_maintainer_response_sample_n": len(ext_maint_response_hours),
         "median_issue_response_hours": median_issue_response_h,
         "issue_response_sample_n": len(issue_resp_hours),
+        "median_issue_maintainer_response_hours": median_issue_maint_response_h,
+        "issue_maintainer_response_sample_n": len(issue_maint_resp_hours),
         "starter_issues_open": starter_open_count,
         "commits_90d": commits_90d,
         "prs_merged_90d": merges_90d,
@@ -758,11 +810,17 @@ def build_grounded_brief(
     bus = assessment["bus_factor"]
     oss = assessment["oss_metrics"]
 
-    resp_str = (
-        f"{oss['median_external_response_hours']}h median first review (n={oss.get('external_response_sample_n', 0)})"
-        if oss["median_external_response_hours"] is not None
-        else "review timing unavailable in Public REST mode"
-    )
+    maint_h = oss.get("median_external_maintainer_response_hours")
+    if maint_h is not None:
+        resp_str = (
+            f"{maint_h}h median maintainer reply (n={oss.get('external_maintainer_response_sample_n', 0)})"
+        )
+    elif oss["median_external_response_hours"] is not None:
+        resp_str = (
+            f"{oss['median_external_response_hours']}h median human reply (n={oss.get('external_response_sample_n', 0)})"
+        )
+    else:
+        resp_str = "review timing unavailable in Public REST mode"
     ext_obs = f"{oss['external_prs_merged']}/{oss.get('external_prs_closed_or_merged', oss['external_prs_total'])} closed/merged"
 
     lines = [

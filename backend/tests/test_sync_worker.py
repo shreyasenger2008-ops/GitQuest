@@ -13,7 +13,8 @@ from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.analytics.normalizer import normalize_sync_payload
+from app.analytics.normalizer import _issue_has_linked_pr, normalize_sync_payload
+from app.analytics.scoring import compute_health_assessment
 from app.core.config import Settings, get_settings
 from app.core.security import create_oauth_state, verify_oauth_state
 from app.db.models import (
@@ -582,3 +583,159 @@ async def test_github_client_follows_301_moved_repo_redirect() -> None:
         gh._client = HttpxClient(transport=MockTransport(handler), follow_redirects=True)
         data = await gh.get_rest("/repos/old-org/moved-repo")
         assert data["full_name"] == "new-org/moved-repo"
+
+
+def test_maintainer_response_vs_human_response_separation() -> None:
+    """Contributor B commenting early must not mask a 2-day maintainer response delay."""
+    now = datetime.now(timezone.utc)
+    pr_created = now - timedelta(days=5)
+    human_comment_at = pr_created + timedelta(hours=1)
+    maintainer_review_at = pr_created + timedelta(hours=48)
+
+    bundle = {
+        "repo": {
+            "id": 200,
+            "name": "resp-test",
+            "full_name": "org/resp-test",
+            "owner": {"login": "org"},
+            "html_url": "https://github.com/org/resp-test",
+        },
+        "contributors": [],
+    }
+    raw_prs = [
+        {
+            "number": 7,
+            "title": "External feature",
+            "url": "https://github.com/org/resp-test/pull/7",
+            "state": "OPEN",
+            "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
+            "createdAt": pr_created.isoformat(),
+            "author": {"login": "contrib-a"},
+            "comments": {
+                "nodes": [
+                    {
+                        "createdAt": human_comment_at.isoformat(),
+                        "authorAssociation": "NONE",
+                        "author": {"login": "contrib-b"},
+                    }
+                ]
+            },
+            "reviews": {
+                "nodes": [
+                    {
+                        "state": "COMMENTED",
+                        "submittedAt": maintainer_review_at.isoformat(),
+                        "authorAssociation": "MEMBER",
+                        "author": {"login": "real-maintainer"},
+                    }
+                ]
+            },
+        }
+    ]
+
+    norm = normalize_sync_payload(
+        bundle=bundle,
+        raw_prs=raw_prs,
+        raw_issues=[],
+        has_graphql_timing=True,
+        was_truncated=False,
+        now=now,
+    )
+    npr = norm.pull_requests[0]
+    assert npr.first_response_at == human_comment_at
+    assert npr.first_maintainer_response_at == maintainer_review_at
+
+    assessment = compute_health_assessment(
+        prs=norm.pr_records,
+        issues=[],
+        rollups=[],
+        contributor_weights=[10],
+        latest_release_at=now - timedelta(days=2),
+        maintainer_weights=[10],
+        has_graphql_timing=True,
+        now=now,
+    )
+    oss = assessment["oss_metrics"]
+    assert oss["median_external_response_hours"] == 1.0
+    assert oss["median_external_maintainer_response_hours"] == 48.0
+    assert oss["external_maintainer_response_sample_n"] == 1
+
+
+def test_issue_linked_pr_detection_cases() -> None:
+    empty_refs: set[int] = set()
+
+    # 1. ConnectedEvent with PullRequest subject -> True
+    assert (
+        _issue_has_linked_pr(
+            {
+                "number": 1,
+                "timelineItems": {
+                    "nodes": [
+                        {
+                            "__typename": "ConnectedEvent",
+                            "subject": {"__typename": "PullRequest", "state": "OPEN"},
+                        }
+                    ]
+                },
+            },
+            empty_refs,
+        )
+        is True
+    )
+
+    # 2. ConnectedEvent with non-PR subject -> False (guards against `or subj` bug)
+    assert (
+        _issue_has_linked_pr(
+            {
+                "number": 2,
+                "timelineItems": {
+                    "nodes": [
+                        {
+                            "__typename": "ConnectedEvent",
+                            "subject": {"__typename": "Issue", "state": "OPEN"},
+                        }
+                    ]
+                },
+            },
+            empty_refs,
+        )
+        is False
+    )
+
+    # 3. CrossReferencedEvent with OPEN PullRequest -> True
+    assert (
+        _issue_has_linked_pr(
+            {
+                "number": 3,
+                "timelineItems": {
+                    "nodes": [
+                        {
+                            "__typename": "CrossReferencedEvent",
+                            "source": {"__typename": "PullRequest", "state": "OPEN"},
+                        }
+                    ]
+                },
+            },
+            empty_refs,
+        )
+        is True
+    )
+
+    # 4. CrossReferencedEvent with CLOSED (unmerged) PullRequest -> False
+    assert (
+        _issue_has_linked_pr(
+            {
+                "number": 4,
+                "timelineItems": {
+                    "nodes": [
+                        {
+                            "__typename": "CrossReferencedEvent",
+                            "source": {"__typename": "PullRequest", "state": "CLOSED"},
+                        }
+                    ]
+                },
+            },
+            empty_refs,
+        )
+        is False
+    )

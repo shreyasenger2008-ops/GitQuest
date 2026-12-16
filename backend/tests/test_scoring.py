@@ -219,6 +219,19 @@ def test_four_state_health_classification() -> None:
     )
     assert abandoned["activity_status"] == "abandoned"
 
+    # 5. Archived repository is always classified abandoned regardless of open issue count
+    archived = compute_health_assessment(
+        prs=[],
+        issues=[],
+        rollups=stable_rollups,
+        contributor_weights=[10],
+        latest_release_at=now - timedelta(days=200),
+        open_issues_count=2,
+        is_archived=True,
+        now=now,
+    )
+    assert archived["activity_status"] == "abandoned"
+
 
 def test_weekly_rollup_spike_detection() -> None:
     now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)

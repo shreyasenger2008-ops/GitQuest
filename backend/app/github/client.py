@@ -43,15 +43,17 @@ query($owner: String!, $name: String!, $cursor: String) {
           nodes {
             state
             submittedAt
+            authorAssociation
             author {
               login
               avatarUrl
             }
           }
         }
-        comments(first: 5) {
+        comments(first: 10) {
           nodes {
             createdAt
+            authorAssociation
             author {
               login
             }
@@ -94,7 +96,7 @@ query($owner: String!, $name: String!, $cursor: String) {
         assignees(first: 3) {
           totalCount
         }
-        comments(first: 5) {
+        comments(first: 10) {
           totalCount
           nodes {
             createdAt
@@ -118,6 +120,9 @@ query($owner: String!, $name: String!, $cursor: String) {
             ... on ConnectedEvent {
               subject {
                 __typename
+                ... on PullRequest {
+                  state
+                }
               }
             }
           }
@@ -221,10 +226,23 @@ class GitHubClient:
             )
 
     async def get_rest(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        """Perform a GET request against the GitHub REST API."""
-        resp = await self._client.get(f"{GITHUB_REST_BASE}{path}", params=params)
-        self._raise_for_status(resp)
-        return resp.json()
+        """Perform a GET request against the GitHub REST API with transient-stream retry."""
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                resp = await self._client.get(f"{GITHUB_REST_BASE}{path}", params=params)
+                self._raise_for_status(resp)
+                return resp.json()
+            except (httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.8)
+                    continue
+                raise GitHubAPIError(
+                    f"Transient GitHub connection error while fetching {path}: {exc}",
+                    status_code=502,
+                ) from exc
+        raise GitHubAPIError(f"GitHub request failed: {last_exc}", status_code=502)
 
     async def fetch_repo_bundle(self, owner: str, name: str) -> dict[str, Any]:
         """Fetch repo metadata, languages, latest release, and weekly commit activity."""

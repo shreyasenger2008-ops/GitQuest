@@ -238,15 +238,25 @@ export function RepoDashboardPage() {
           </div>
         </div>
         <div>
-          <div className="text-xs text-slate-500">Median 1st PR Reply</div>
+          <div className="text-xs text-slate-500">Median Maintainer Reply</div>
           <div className="mt-1 font-mono text-2xl font-semibold text-slate-900">
-            {formatHours(oss?.median_external_response_hours ?? null)}
-            {oss?.external_response_sample_n ? (
+            {formatHours(
+              oss?.median_external_maintainer_response_hours ??
+                oss?.median_external_response_hours ??
+                null
+            )}
+            {(oss?.external_maintainer_response_sample_n || oss?.external_response_sample_n) ? (
               <span className="ml-1.5 text-xs font-normal text-slate-500">
-                (n={oss.external_response_sample_n})
+                (n={oss.external_maintainer_response_sample_n ?? oss.external_response_sample_n})
               </span>
             ) : null}
           </div>
+          {oss?.median_external_maintainer_response_hours != null &&
+            oss?.median_external_response_hours != null && (
+              <div className="mt-0.5 font-mono text-[11px] text-slate-400">
+                1st human: {formatHours(oss.median_external_response_hours)}
+              </div>
+            )}
         </div>
         <div>
           <div className="text-xs text-slate-500">Bus Factor (80%)</div>
@@ -504,7 +514,7 @@ export function RepoDashboardPage() {
                         <tr className="border-b border-[var(--border-hairline)] text-slate-500">
                           <th className="pb-2 font-medium">PR</th>
                           <th className="pb-2 font-medium">State</th>
-                          <th className="pb-2 text-right font-medium">1st Reply</th>
+                          <th className="pb-2 text-right font-medium">Maintainer / Human</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -524,7 +534,10 @@ export function RepoDashboardPage() {
                               {pr.state}
                             </td>
                             <td className="py-2.5 text-right font-mono text-slate-700">
-                              {formatHours(pr.response_hours)}
+                              {formatHours(pr.maintainer_response_hours ?? null)}{" "}
+                              <span className="text-slate-400">
+                                / {formatHours(pr.response_hours)}
+                              </span>
                             </td>
                           </tr>
                         ))}

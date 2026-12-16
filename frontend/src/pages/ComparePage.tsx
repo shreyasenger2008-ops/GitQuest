@@ -133,9 +133,18 @@ export function ComparePage() {
         </div>
       </section>
 
-      {repos.length === 0 ? (
+      {selected.length === 0 ? (
         <div className="rounded-lg border border-dashed border-slate-300 py-12 text-center text-sm text-slate-500">
           Select at least one repository above to compare metrics.
+        </div>
+      ) : compareQuery.isLoading ? (
+        <div className="space-y-4">
+          <div className="h-64 animate-pulse rounded-lg bg-slate-100" />
+          <div className="h-72 animate-pulse rounded-lg bg-slate-100" />
+        </div>
+      ) : repos.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-slate-300 py-12 text-center text-sm text-slate-500">
+          Could not load selected repositories for comparison.
         </div>
       ) : (
         <>
