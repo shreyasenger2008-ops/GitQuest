@@ -1,12 +1,23 @@
 # GitQuest
 
 [![CI](https://github.com/shreyasenger2008-ops/GitQuest/actions/workflows/ci.yml/badge.svg)](https://github.com/shreyasenger2008-ops/GitQuest/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](backend/pyproject.toml)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6.svg)](frontend/package.json)
 
-**GitQuest** is an open-source GitHub repository intelligence platform built to help contributors evaluate project maintenance, maintainer responsiveness, collaboration dynamics, and starter opportunities before writing a single line of code.
+**Turn any public GitHub repository into a contributor readiness and maintenance intelligence dashboard before you open your first pull request.**
 
 ---
 
-## Dashboard Tour
+## Why GitQuest
+
+Star counts and raw commit graphs hide whether an open-source repository actually welcomes external contributors. Before investing hours reading code and writing a patch, contributors cannot easily tell whether maintainers review outside PRs, how fast issues get triaged, or whether a project is silently slipping into backlog decay behind historical commit numbers. GitQuest analyzes GitHub REST and GraphQL activity to surface external PR merge rates, maintainer-specific first-response latency, bus factor risk, collaboration networks, and ranked starter issues in one place.
+
+---
+
+## Screenshots & Demo
+
+Live demo: <ADD LINK AFTER DEPLOYING>
 
 | Explore & 4-State Discovery | Repository Overview & Health Breakdown |
 | :---: | :---: |
@@ -19,25 +30,76 @@
 ### Side-by-Side Repository Comparison
 ![Compare Repositories](docs/screenshots/compare.png)
 
----
-
-## Key Capabilities
-- **4-State Maintenance Classification:** Distinguishes **Active**, **Stable** (mature/low-churn with continued maintenance), **At Risk** (declining responsiveness or maintainer concentration), and **Abandoned** (archived or multi-signal maintenance & backlog decay—never flagged by low commits alone).
-- **Maintainer-Specific vs. Human Response Time:** Separates *Time to First Human Response* from *Time to First Maintainer Response* so early comments from non-maintainers never mask maintainer review latency.
-- **Statistically Calibrated Health Score (`0–100`) & Confidence:** Applies Bayesian shrinkage on small PR samples, confidence-aware caps, observation denominators (`n=...`, `merged/closed`), and `high` / `medium` / `low` confidence ratings across all five pillars.
-- **Quest Board (OSS Readiness):** Breaks down **first-time**, **returning external**, and **core** PR outcomes and ranks open issues by **difficulty** (`starter` / `intermediate` / `advanced`) and **opportunity score** (accounting for assignees, linked open/merged PRs, maintainer replies, comment contention, and staleness).
-- **Collaboration Network & Heatmap:** Interactive D3.js PR author ↔ reviewer force graph with review concentration alerts and a 52-week activity heatmap.
-- **Grounded Contributor Briefs:** Summarizes current momentum with clickable `PR #...` and `Issue #...` evidence links (deterministic by default without any AI key; optionally enhanced with `GEMINI_API_KEY` or `OPENAI_API_KEY`).
+> On first launch, GitQuest seeds four clearly labeled **Synthetic demo data** repositories (`demo-org/active-example`, `demo-org/stable-example`, `demo-org/at-risk-example`, `demo-org/abandoned-example`)—one per health state. Analyze any real public GitHub repository via the `owner/repo` analyze bar.
 
 ---
 
-## System Architecture
+## Quick Start (Local SQLite, No Docker Required)
 
-GitQuest separates ingestion and analytics into five decoupled stages so normalization and scoring remain pure Python with zero HTTP or ORM dependencies:
+**Prerequisites:** Python 3.11+ and Node.js 20+ (with npm).
+
+### 1. Start the Backend API (Terminal 1)
+
+**macOS / Linux (`bash` / `zsh`):**
+```bash
+cd backend
+python3 -m venv .venv && source .venv/bin/activate
+pip install --upgrade pip && pip install -e ".[dev]"
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+**Windows (PowerShell):**
+```powershell
+cd backend
+python -m venv .venv; .\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip; pip install -e ".[dev]"
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+### 2. Start the Frontend App (Terminal 2)
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+### 3. Open GitQuest
+
+Visit `http://localhost:5173`. Add a `GITHUB_FALLBACK_TOKEN` in `.env` (or pass a session PAT in the UI Capabilities modal) to enable full GraphQL review/timeline depth; without a token, GitQuest uses GitHub's unauthenticated REST API fallback.
+
+---
+
+## Docker Setup
+
+Copy `.env.example` to `.env` and set `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, and (for production) a `>=32`-character `APP_SECRET_KEY`:
+
+```bash
+cp .env.example .env
+```
+
+- **Production-like stack** (multi-stage backend running as non-root `appuser` without `--reload`, Nginx serving `frontend/dist` with `/api` proxy, PostgreSQL 16, Redis 7, ARQ worker):
+  ```bash
+  docker compose up --build
+  ```
+- **Hot-reload development stack** (mounted `./backend` and `./frontend`, `uvicorn --reload`, Vite dev server):
+  ```bash
+  docker compose -f docker-compose.dev.yml up --build
+  ```
+
+PostgreSQL schema migrations are managed exclusively by Alembic (`001_initial` through `004_repo_is_demo`), executed via `alembic upgrade head` in the backend container startup command.
+
+---
+
+## How It Works
+
+### System Architecture
+
+GitQuest separates ingestion and analytics into decoupled stages so normalization and scoring remain pure Python with zero HTTP or ORM dependencies:
 
 ```mermaid
 flowchart LR
-  UI["React + TypeScript<br/>(Recharts, D3.js, TanStack Query)"] -->|REST JSON| API["FastAPI Router<br/>(/repos, /quests, /network, /compare, /webhooks)"]
+  UI["React + TypeScript<br/>(Recharts, D3.js, TanStack Query)"] -->|REST JSON + HttpOnly Cookie| API["FastAPI Router<br/>(/repos, /quests, /network, /compare, /webhooks)"]
   API -->|Enqueue SyncJob| Worker["Async Worker<br/>(ARQ + Redis or in-process asyncio)"]
   Worker -->|1. Collection| GH["GitHubClient<br/>(GraphQL v4 + REST v3 + 301 Redirects)"]
   GH -->|2. Normalisation| Norm["normalizer.py<br/>(Pure dataclasses, role & PR-link signals)"]
@@ -46,9 +108,7 @@ flowchart LR
   DB --> API
 ```
 
----
-
-## Data Ingestion & Normalisation Flow
+### Data Ingestion & Normalisation Flow
 
 ```mermaid
 sequenceDiagram
@@ -63,7 +123,7 @@ sequenceDiagram
   alt Cached within 12h TTL
     API-->>User: cached: true
   else Fresh or Forced Sync
-    API->>JobDB: Create SyncJob (queued)
+    API->>JobDB: Rate limit & queue cap check -> Create SyncJob
     API-->>User: job_id (frontend polls GET /api/jobs/{id})
     JobDB->>GH: Fetch repo bundle, PRs+reviews, issues+timeline
     GH->>Pure: Raw payloads -> NormalizedSyncBundle
@@ -74,31 +134,21 @@ sequenceDiagram
   end
 ```
 
----
+### Health Scoring Methodology (`0–100`)
 
-## Health Scoring Methodology
-
-Each repository receives a `0–100` score across five equally weighted (`20 pts` max) pillars:
+Each repository is scored across five equally weighted (`20 pts` max) pillars:
 
 | Pillar | Max | Signals & Calibration |
 | :--- | :--- | :--- |
 | **Maintenance Cadence** | 20 | Active non-bot commit/PR-merge weeks in the last 90 days + release recency (`180d` / `365d` bonus). |
-| **External PR Responsiveness** | 20 | **Maintainer-specific** median first-reply latency + Bayesian-smoothed merge rate `(merged + 2.5) / (closed_or_merged + 5.0)`. Capped at `14/20` (`<3` PRs), `17/20` (`<5` PRs), `13.5/20` (`>7d` median reply), and `10/20` (`>14d` median reply). |
+| **External PR Responsiveness** | 20 | Maintainer-specific median first-reply latency + Bayesian-smoothed merge rate `(merged + 2.5) / (closed_or_merged + 5.0)`. Capped at `14/20` (`<3` PRs), `17/20` (`<5` PRs), `13.5/20` (`>7d` median reply), and `10/20` (`>14d` median reply). |
 | **Bus Factor & Diversity** | 20 | `min(overall_bus_factor, maintainer_bus_factor)` at 80% activity coverage; penalizes `>=75%` single-reviewer concentration; caps historical-only committers at `10/20`. |
-| **Issue Triage Velocity** | 20 | 90-day issue resolution ratio + median maintainer first-reply speed (`<=24h` / `72h` / `168h`). |
+| **Issue Triage Velocity** | 20 | 90-day issue resolution ratio + median maintainer first-reply latency (`<=24h` / `72h` / `168h`). |
 | **Activity Stability** | 20 | Proportion of active non-zero weeks across the trailing 26 weeks. |
 
-### 4-State Maintenance Classification
-- **Active:** `>= 8` non-bot commits/merges in 90 days or `>= 4` active weeks (unless slow `>7d` replies + `<25%` external merge rate indicate `At Risk`).
-- **Stable:** Low commit volume, *but* not archived, with clean backlog (`<= 20` open issues & `>= 60%` close ratio), release within 365 days, or `<= 96h` issue response latency.
-- **At Risk:** Slowing cadence paired with unreviewed external PRs (`>= 3`), single-maintainer bottlenecks with slow replies, or deteriorating responsiveness.
-- **Abandoned:** Archived on GitHub, *or* 0 commits/merges in 180d + no release in 365d combined with stale push (`> 365d`) or decaying backlog (`< 40%` issue resolution / unanswered PRs / `> 25` open issues).
+### Maintainer Identification Methodology
 
----
-
-## Maintainer Identification Methodology
-
-GitQuest never promotes historical committers to active maintainers on commit count alone. Roles are assigned in priority order with explicit provenance (`role_method`) and confidence (`role_confidence`):
+GitQuest never promotes historical committers to active maintainers on historical commit count alone. Roles are assigned with explicit provenance (`role_method`) and confidence (`role_confidence`):
 
 | Priority | Signal | Assigned Role | Method (`role_method`) | Confidence |
 | :--- | :--- | :--- | :--- | :--- |
@@ -110,9 +160,7 @@ GitQuest never promotes historical committers to active maintainers on commit co
 | 6 | Historical commits only (`0` PRs/reviews in window) | `historical_committer` | `historical_commits` | `low` |
 | 7 | External PR author | `external` | `external_pr` | `high` |
 
----
-
-## Database Schema (ER Diagram)
+### Database Schema
 
 ```mermaid
 erDiagram
@@ -130,102 +178,45 @@ erDiagram
 
 ---
 
-## Limitations & Confidence Interpretation
+## Design Decisions
 
-- **Confidence Badges (`HIGH` / `MEDIUM` / `LOW`):** Reflect sample size (`n` PRs/issues) and whether GraphQL review/comment timestamps were available.
-- **Unauthenticated Public Mode vs. GraphQL Depth:** Without `GITHUB_FALLBACK_TOKEN`, GitHub OAuth, or a session PAT, GitQuest uses GitHub's unauthenticated REST fallback (60 req/hr per IP). REST list endpoints omit nested PR review edges and issue comment author associations, so review networks and first-reply timings are explicitly marked *unavailable* (`medium`/`low` confidence) rather than scored as `0`.
-- **Rolling 12-Month Bounded Window:** Detailed PR, review, and issue ingestion covers the trailing `365` days (`MAX_PRS_PER_SYNC=300`, `MAX_ISSUES_PER_SYNC=250`) to avoid monorepo timeouts; truncated repositories are flagged `medium` confidence.
-- **Heuristic Quest Ranking:** Issue difficulty and opportunity scores use GitHub metadata (labels, assignees, linked open/merged PRs, maintainer replies, comment contention, age) rather than AST/complexity analysis.
-- **Docker Runtime Verification:** `docker-compose.yml` and `alembic` migrations (`001_initial`, `002_maintainer_quest`, `003_maintainer_response`) are provided for PostgreSQL + Redis + ARQ; automated tests and live browser runs in this environment ran against SQLite + in-process `asyncio`.
-
----
-
-## Prerequisites
-- **Python 3.11+**
-- **Node.js 20+** and **npm**
-- *(Optional, for Docker mode)* **Docker** & **Docker Compose**
+- **Why Bayesian shrinkage on PR merge rate:** A repository with 2/2 merged external PRs has a raw merge rate of 100%, which would otherwise rank alongside a project merging 45/48 PRs. Smoothing toward a 50% prior `(merged + 2.5) / (closed_or_merged + 5.0)` and capping pillar scores below 5 PRs prevents tiny samples from inflating scores.
+- **Why separate maintainer response time from first human response time:** If an outside contributor comments on a new PR after 10 minutes while maintainers take 9 days to review it, measuring generic first-non-author comments hides review latency. GitQuest tracks both metrics separately.
+- **Why 4 maintenance states instead of Active / Abandoned:** Low commit churn does not equal abandonment—stable libraries routinely go months between releases while answering issues promptly. Distinguishing **Active**, **Stable**, **At Risk**, and **Abandoned** avoids penalizing finished, well-tended libraries while catching silent backlog decay early.
+- **Security defaults:** GitHub OAuth requests only `read:user` scope, stores sessions in `HttpOnly` `SameSite=Lax` cookies (24h JWT lifetime), enforces sliding-window IP rate limits and active job caps on `POST /api/repos/analyze`, and restricts CORS methods/headers based on `ENVIRONMENT`.
 
 ---
 
-## Local Development (SQLite + In-Process Worker, No Docker Required)
+## Limitations
 
-### 1. Backend Setup & Run
-**macOS / Linux (`bash` / `zsh`):**
-```bash
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -e ".[dev]"
-uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-
-**Windows (PowerShell):**
-```powershell
-cd backend
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -e ".[dev]"
-uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-
-On first startup, GitQuest creates `backend/gitquest.db` and seeds 4 clearly labeled synthetic demo repositories (`demo-org/active-example`, `demo-org/stable-example`, `demo-org/at-risk-example`, `demo-org/abandoned-example` — one per health state). Use the **Analyze** bar in the header or Explore page to run live analytics on any real GitHub repository.
-
-### 2. Frontend Setup & Run (Second Terminal)
-```bash
-cd frontend
-npm install
-npm run dev
-```
-Open `http://localhost:5173`.
+- **Unauthenticated REST mode:** Without `GITHUB_FALLBACK_TOKEN`, GitHub OAuth, or a session PAT, unauthenticated GitHub REST calls are capped at 60 req/hr per IP and lack nested GraphQL review/timeline fields, lowering confidence ratings to `medium`/`low`.
+- **Bounded sync window:** Ingestion covers the trailing `365` days up to `300` PRs and `250` issues (`MAX_PRS_PER_SYNC` / `MAX_ISSUES_PER_SYNC`) to avoid monorepo timeouts; truncated snapshots are flagged `medium` confidence.
+- **Heuristic quest ranking:** Starter issue difficulty (`starter` / `intermediate` / `advanced`) and opportunity scores rely on GitHub metadata (labels, assignees, linked open/merged PRs, maintainer replies, comment contention, age) rather than codebase static analysis.
+- **Docker image runtime:** Multi-stage Dockerfiles and PostgreSQL + Redis Compose definitions are included for containerized deployments, while automated CI tests run against SQLite + in-memory rate limiting.
 
 ---
 
-## Docker Compose & Production Deployment
+## Roadmap
 
-1. Copy `.env.example` to `.env` (`cp .env.example .env` or `Copy-Item .env.example .env`).
-2. Start PostgreSQL 16, Redis 7, FastAPI backend (runs `alembic upgrade head`), ARQ worker, and frontend:
-   ```bash
-   docker compose up --build
-   ```
-3. **Standalone Production Checklist:** Set `ENVIRONMENT=production`, `APP_SECRET_KEY` (`>=32` random chars via `openssl rand -hex 32`), `TOKEN_ENCRYPTION_KEY`, `DATABASE_URL`, `REDIS_URL`, `USE_ARQ_WORKER=true`, `FRONTEND_URL`, and GitHub OAuth / `GITHUB_FALLBACK_TOKEN` / `GITHUB_WEBHOOK_SECRET`. Run `alembic upgrade head`, start `uvicorn app.main:app` + `arq app.worker.main.WorkerSettings`, and serve `frontend/dist` (`npm ci && npm run build`).
+- Incremental delta syncing (`since` cursors / conditional ETag requests) for high-volume monorepos
+- Webhook-triggered differential updates on `pull_request` and `issues` events beyond `push` invalidation
+- Custom repository watchlists and weekly health regression digests
+- Saved comparison presets and shareable PNG/CSV snapshot exports
 
 ---
 
-## Test Coverage & Verification
+## Verification
 
-The automated suite (`19` tests across [test_api.py](backend/tests/test_api.py), [test_scoring.py](backend/tests/test_scoring.py), and [test_sync_worker.py](backend/tests/test_sync_worker.py)) covers:
-- Atomic sync persistence & failed-sync snapshot preservation + repeat-sync idempotency
-- Maintainer vs. human first-response time separation & `ConnectedEvent` / `CrossReferencedEvent` linked-PR detection
-- Small-sample (`2/2`) Bayesian shrinkage, empty repos, slow-review caps, and 4-state / archived repo classification
-- Multi-page GraphQL pagination, `301` moved-repo redirects, `429` rate-limit reset messages, signed webhooks, and security headers
+Run linting, backend tests (`29` pytest tests across API routes, Alembic migrations, scoring, security, and sync worker), frontend tests (`4` Vitest + React Testing Library tests), and the production frontend build locally:
 
 **macOS / Linux:**
 ```bash
-cd backend
-source .venv/bin/activate
-ruff check app tests
-pytest -v
-
-cd ../frontend
-npm run build
+cd backend && ruff check app tests && pytest -v
+cd ../frontend && npm test && npm run build
 ```
 
 **Windows PowerShell:**
 ```powershell
-cd backend
-.\.venv\Scripts\ruff.exe check app tests
-.\.venv\Scripts\pytest.exe -v
-
-cd ..\frontend
-npm run build
+cd backend; .\.venv\Scripts\ruff.exe check app tests; .\.venv\Scripts\pytest.exe -v
+cd ..\frontend; npm test; npm run build
 ```
-
----
-
-## Troubleshooting
-
-- **Vite `Permission denied` after extracting a ZIP:** Delete `frontend/node_modules` and reinstall cleanly (`rm -rf node_modules && npm install && npm run build`).
-- **GitHub API `429` / Rate Limit Reached:** Unauthenticated REST calls are capped at 60/hr per IP. Click **Public Mode** in the top navbar to enter a session-only GitHub PAT, or set `GITHUB_FALLBACK_TOKEN` in `.env`.
-- **SQLite schema mismatch after pulling updates:** Stop the backend, delete `backend/gitquest.db`, and restart `uvicorn`.
