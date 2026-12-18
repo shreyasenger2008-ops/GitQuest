@@ -1,4 +1,4 @@
-"""Idempotent demo seed data for showcase OSS repositories on initial startup."""
+"""Idempotent synthetic demo seed data for initial startup (one repo per health state)."""
 
 import random
 from datetime import datetime, timedelta, timezone
@@ -25,7 +25,7 @@ from app.db.models import (
 
 
 async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
-    """Populate representative OSS showcase repos across all 4 health states if DB is empty."""
+    """Populate four synthetic demo repos (one per health state) if DB is empty."""
     count_res = await session.execute(select(func.count(Repository.id)))
     if (count_res.scalar() or 0) > 0:
         return
@@ -35,19 +35,19 @@ async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
 
     specs = [
         {
-            "github_id": 160919119,
-            "owner": "fastapi",
-            "name": "fastapi",
-            "description": "FastAPI framework, high performance, easy to learn, fast to code, ready for production",
+            "github_id": 900001001,
+            "owner": "demo-org",
+            "name": "active-example",
+            "description": "Synthetic demo repository modeling an actively maintained Python web toolkit with responsive reviews",
             "primary_language": "Python",
             "languages": {"Python": 1950000, "Shell": 14000, "Dockerfile": 4200},
-            "stars": 81500,
-            "forks": 6950,
-            "open_issues_count": 320,
-            "topics": ["python", "fastapi", "openapi", "pydantic", "async"],
-            "release_tag": "0.115.6",
+            "stars": 18400,
+            "forks": 1620,
+            "open_issues_count": 48,
+            "topics": ["demo", "python", "web", "async"],
+            "release_tag": "v2.4.0",
             "release_days_ago": 9,
-            "maintainers": ["tiangolo", "Kludex", "adriangb", "patrick91"],
+            "maintainers": ["ada-core", "marco-maint", "lin-dev", "sam-oss"],
             "externals": ["alex-dev", "nina-oss", "devon-py", "kiran-ml", "sara-cloud", "lucas-b"],
             "weekly_commit_base": 18,
             "ext_merge_prob": 0.72,
@@ -56,49 +56,22 @@ async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
             "issue_count": 32,
             "recent_only": True,
             "starter_issues": [
-                "Docs: Clarify lifespan events with background tasks example",
-                "Test: Add edge-case validation test for nested UploadFile models",
-                "Typing: Improve Annotated Query parameter generic inference",
+                "Docs: Clarify lifecycle hooks with background worker example",
+                "Test: Add edge-case validation test for nested upload models",
+                "Typing: Improve generic inference on query parameter helpers",
             ],
         },
         {
-            "github_id": 257485422,
-            "owner": "vitejs",
-            "name": "vite",
-            "description": "Next generation frontend tooling. It's fast!",
-            "primary_language": "TypeScript",
-            "languages": {"TypeScript": 2650000, "JavaScript": 190000, "CSS": 38000},
-            "stars": 71200,
-            "forks": 6450,
-            "open_issues_count": 410,
-            "topics": ["vite", "frontend", "bundler", "esm", "typescript"],
-            "release_tag": "v6.0.3",
-            "release_days_ago": 5,
-            "maintainers": ["yyx990803", "patak-dev", "sapphi-red", "bluwy", "sodatea"],
-            "externals": ["maya-ts", "omar-web", "chen-ui", "elena-js", "samir-dx"],
-            "weekly_commit_base": 28,
-            "ext_merge_prob": 0.78,
-            "ext_resp_hours": (3, 24),
-            "pr_count": 56,
-            "issue_count": 36,
-            "recent_only": True,
-            "starter_issues": [
-                "feat(cli): Warn when deprecated CSS preprocessor option is detected",
-                "docs: Add migration note for Environment API plugin hooks",
-                "fix(hmr): Preserve query hash on CSS module reload",
-            ],
-        },
-        {
-            "github_id": 888000222,
-            "owner": "core-utils",
-            "name": "stable-toml",
-            "description": "Mature zero-dependency TOML parser with clean backlog and responsive security patches",
+            "github_id": 900001002,
+            "owner": "demo-org",
+            "name": "stable-example",
+            "description": "Synthetic demo repository modeling a mature, low-churn parser library with clean issue triage",
             "primary_language": "Rust",
             "languages": {"Rust": 640000, "Shell": 8500},
             "stars": 6800,
             "forks": 310,
             "open_issues_count": 7,
-            "topics": ["rust", "toml", "parser", "mature"],
+            "topics": ["demo", "rust", "parser", "mature"],
             "release_tag": "v2.1.0",
             "release_days_ago": 110,
             "maintainers": ["alice-rs", "ben-core"],
@@ -115,16 +88,16 @@ async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
             ],
         },
         {
-            "github_id": 777000333,
-            "owner": "async-tools",
-            "name": "queue-kit",
-            "description": "Task queue wrapper experiencing single-maintainer bottleneck and growing unreviewed PRs",
+            "github_id": 900001003,
+            "owner": "demo-org",
+            "name": "at-risk-example",
+            "description": "Synthetic demo repository modeling declining maintenance with single-maintainer review bottlenecks",
             "primary_language": "Go",
             "languages": {"Go": 510000, "Makefile": 4200},
             "stars": 3900,
             "forks": 420,
             "open_issues_count": 64,
-            "topics": ["go", "queue", "workers"],
+            "topics": ["demo", "go", "queue", "workers"],
             "release_tag": "v0.9.4",
             "release_days_ago": 220,
             "maintainers": ["solo-gopher"],
@@ -141,16 +114,16 @@ async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
             ],
         },
         {
-            "github_id": 999000111,
-            "owner": "legacy-ui",
-            "name": "classic-grid",
-            "description": "Legacy data grid component for older React applications (stalled maintenance & unanswered backlog)",
+            "github_id": 900001004,
+            "owner": "demo-org",
+            "name": "abandoned-example",
+            "description": "Synthetic demo repository modeling a stalled project with unanswered issues and zero recent releases",
             "primary_language": "JavaScript",
             "languages": {"JavaScript": 480000, "CSS": 95000},
             "stars": 4200,
             "forks": 610,
             "open_issues_count": 185,
-            "topics": ["react", "table", "grid"],
+            "topics": ["demo", "javascript", "table", "legacy"],
             "release_tag": "v1.4.2",
             "release_days_ago": 410,
             "maintainers": ["solo-author"],
@@ -163,7 +136,7 @@ async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
             "recent_only": False,
             "force_status": "abandoned",
             "starter_issues": [
-                "React 19 peer dependency compatibility fix",
+                "Update peer dependency compatibility range",
             ],
         },
     ]
@@ -180,7 +153,7 @@ async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
             return existing
         c = Contributor(
             login=login,
-            avatar_url=f"https://avatars.githubusercontent.com/{login}",
+            avatar_url=None,
             is_bot=False,
         )
         session.add(c)
@@ -209,6 +182,7 @@ async def seed_demo_repositories_if_empty(session: AsyncSession) -> None:
             latest_release_tag=spec["release_tag"],
             latest_release_at=release_at,
             sync_window_days=365,
+            is_demo=True,
             last_synced_at=now,
         )
         session.add(repo)

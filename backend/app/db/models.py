@@ -81,6 +81,7 @@ class Repository(Base):
     )
 
     sync_window_days: Mapped[int] = mapped_column(Integer, default=365)
+    is_demo: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, index=True
     )

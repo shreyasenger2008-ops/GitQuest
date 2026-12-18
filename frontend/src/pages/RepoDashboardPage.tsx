@@ -21,6 +21,7 @@ import {
 } from "../components/CollaborationGraph";
 import {
   ConfidenceBadge,
+  DemoDataBadge,
   formatCompactNumber,
   formatHours,
   StatusBadge,
@@ -158,6 +159,7 @@ export function RepoDashboardPage() {
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="font-mono text-xl font-semibold text-slate-900">{repo.full_name}</h1>
             <StatusBadge status={repo.activity_status} />
+            {repo.is_demo && <DemoDataBadge />}
             {confidence && (
               <ConfidenceBadge level={confidence.level} reason={confidence.reason} />
             )}
@@ -213,6 +215,15 @@ export function RepoDashboardPage() {
       {syncError && (
         <div className="rounded-md border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800">
           {syncError}
+        </div>
+      )}
+
+      {repo.is_demo && (
+        <div className="rounded-md border border-violet-200 bg-violet-50/70 px-4 py-2.5 text-xs text-violet-900">
+          <strong>Synthetic demo data:</strong> Metrics on this showcase repository are
+          generated locally for demonstration. Enter any real public{" "}
+          <span className="font-mono">owner/repo</span> in the analyze bar above to inspect live
+          GitHub data.
         </div>
       )}
 

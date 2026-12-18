@@ -6,6 +6,7 @@ import { ArrowRight, GitFork, RefreshCw, Scale, Star } from "lucide-react";
 import { api, type RepoCard, type SyncJobStatus } from "../api/client";
 import {
   ConfidenceBadge,
+  DemoDataBadge,
   formatCompactNumber,
   formatHours,
   StatusBadge,
@@ -342,7 +343,10 @@ function RepoShowcaseCard({
               </span>
             </div>
           </div>
-          <StatusBadge status={repo.activity_status} />
+          <div className="flex flex-col items-end gap-1">
+            <StatusBadge status={repo.activity_status} />
+            {repo.is_demo && <DemoDataBadge />}
+          </div>
         </div>
 
         <p className="mt-3 line-clamp-2 text-xs leading-relaxed text-slate-600">

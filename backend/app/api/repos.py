@@ -86,6 +86,7 @@ def _serialize_repo_card(repo: Repository) -> dict[str, Any]:
         "activity_status": repo.activity_status,
         "bus_factor": repo.bus_factor,
         "oss_metrics": repo.oss_metrics_json,
+        "is_demo": repo.is_demo,
         "last_synced_at": repo.last_synced_at.isoformat() if repo.last_synced_at else None,
     }
 

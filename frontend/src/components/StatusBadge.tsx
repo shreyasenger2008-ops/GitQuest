@@ -65,6 +65,17 @@ export function ConfidenceBadge({
   );
 }
 
+export function DemoDataBadge() {
+  return (
+    <span
+      title="Synthetic demo repository seeded for exploration — analyze any real public GitHub repo via the search bar"
+      className="inline-flex items-center rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-violet-800"
+    >
+      Synthetic demo data
+    </span>
+  );
+}
+
 export function formatCompactNumber(n: number): string {
   if (n >= 1000) {
     return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;

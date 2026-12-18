@@ -168,7 +168,7 @@ pip install -e ".[dev]"
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-On first startup, GitQuest creates `backend/gitquest.db` and seeds 5 showcase repositories (`Active`, `Stable`, `At Risk`, `Abandoned`).
+On first startup, GitQuest creates `backend/gitquest.db` and seeds 4 clearly labeled synthetic demo repositories (`demo-org/active-example`, `demo-org/stable-example`, `demo-org/at-risk-example`, `demo-org/abandoned-example` — one per health state). Use the **Analyze** bar in the header or Explore page to run live analytics on any real GitHub repository.
 
 ### 2. Frontend Setup & Run (Second Terminal)
 ```bash

@@ -187,6 +187,7 @@ async def persist_repository_snapshot(
             repo.latest_release_tag = meta.latest_release_tag
             repo.latest_release_at = meta.latest_release_at
             repo.sync_window_days = sync_window_days
+            repo.is_demo = False
             repo.health_score = assessment["health_score"]
             repo.health_breakdown_json = assessment["health_breakdown"]
             repo.oss_metrics_json = assessment["oss_metrics"]

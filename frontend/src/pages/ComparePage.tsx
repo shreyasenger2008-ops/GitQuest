@@ -13,7 +13,12 @@ import {
 } from "recharts";
 
 import { api } from "../api/client";
-import { formatCompactNumber, formatHours, StatusBadge } from "../components/StatusBadge";
+import {
+  DemoDataBadge,
+  formatCompactNumber,
+  formatHours,
+  StatusBadge,
+} from "../components/StatusBadge";
 
 const COMPARE_COLORS = ["#0d6efd", "#0f766e", "#d97706", "#334155"];
 
@@ -161,12 +166,15 @@ export function ComparePage() {
                       key={r.full_name}
                       className="px-4 py-3 font-mono font-semibold text-slate-900"
                     >
-                      <Link
-                        to={`/repo/${r.owner}/${r.name}`}
-                        className="hover:text-[var(--data-primary)]"
-                      >
-                        {r.full_name}
-                      </Link>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Link
+                          to={`/repo/${r.owner}/${r.name}`}
+                          className="hover:text-[var(--data-primary)]"
+                        >
+                          {r.full_name}
+                        </Link>
+                        {r.is_demo && <DemoDataBadge />}
+                      </div>
                     </th>
                   ))}
                 </tr>

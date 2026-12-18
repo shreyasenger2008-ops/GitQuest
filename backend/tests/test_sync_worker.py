@@ -190,6 +190,7 @@ async def test_sync_worker_full_pipeline_and_bot_filtering() -> None:
         )
         repo = repo_res.scalar_one()
         assert repo.health_score > 0
+        assert repo.is_demo is False
         # Bot PR #12 must be excluded from external_prs_total (only PR #11 counts)
         assert repo.oss_metrics_json["external_prs_total"] == 1
         assert repo.oss_metrics_json["starter_issues_open"] == 1
@@ -267,7 +268,7 @@ async def test_capabilities_and_signed_webhook(webhook_client: AsyncClient) -> N
     old_secret = settings.github_webhook_secret
     settings.github_webhook_secret = "super-secret-webhook-key"
     try:
-        payload = json.dumps({"repository": {"full_name": "fastapi/fastapi"}}).encode("utf-8")
+        payload = json.dumps({"repository": {"full_name": "demo-org/active-example"}}).encode("utf-8")
         bad_resp = await webhook_client.post(
             "/api/webhooks/github",
             content=payload,
@@ -291,7 +292,7 @@ async def test_capabilities_and_signed_webhook(webhook_client: AsyncClient) -> N
         assert good_resp.status_code == 200
         body = good_resp.json()
         assert body["accepted"] is True
-        assert body["full_name"] == "fastapi/fastapi"
+        assert body["full_name"] == "demo-org/active-example"
         mock_enqueue.assert_called_once()
     finally:
         settings.github_webhook_secret = old_secret
@@ -305,7 +306,7 @@ async def test_security_hardening_guards(webhook_client: AsyncClient) -> None:
     try:
         resp = await webhook_client.post(
             "/api/webhooks/github",
-            json={"repository": {"full_name": "fastapi/fastapi"}},
+            json={"repository": {"full_name": "demo-org/active-example"}},
         )
         assert resp.status_code == 503
     finally:

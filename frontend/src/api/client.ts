@@ -62,6 +62,7 @@ export interface RepoCard {
   activity_status: ActivityStatus;
   bus_factor: number;
   oss_metrics: OssMetrics;
+  is_demo?: boolean;
   last_synced_at: string | null;
 }
 

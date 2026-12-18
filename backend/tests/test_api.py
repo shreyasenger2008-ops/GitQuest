@@ -43,55 +43,64 @@ async def test_health_and_seeded_repos_list_and_filters(client: AsyncClient) -> 
     assert repos_resp.status_code == 200
     body = repos_resp.json()
     repos = body["repositories"]
-    assert len(repos) == 5
+    assert len(repos) == 4
+    assert all(r["is_demo"] is True for r in repos)
+    assert {r["full_name"] for r in repos} == {
+        "demo-org/active-example",
+        "demo-org/stable-example",
+        "demo-org/at-risk-example",
+        "demo-org/abandoned-example",
+    }
     statuses = {r["activity_status"] for r in repos}
-    assert {"active", "stable", "at_risk", "abandoned"} <= statuses
+    assert statuses == {"active", "stable", "at_risk", "abandoned"}
     assert "Python" in body["available_languages"]
 
-    # Filter by status=at_risk and language=Python
     at_risk_resp = await client.get("/api/repos?status=at_risk")
     assert at_risk_resp.status_code == 200
     assert len(at_risk_resp.json()["repositories"]) == 1
 
     py_resp = await client.get("/api/repos?language=Python&min_health=70&sort=stars")
     assert py_resp.status_code == 200
-    assert py_resp.json()["repositories"][0]["full_name"] == "fastapi/fastapi"
+    assert py_resp.json()["repositories"][0]["full_name"] == "demo-org/active-example"
 
 
 async def test_repo_overview_quests_network_and_compare(client: AsyncClient) -> None:
-    ov = await client.get("/api/repos/fastapi/fastapi/overview")
+    ov = await client.get("/api/repos/demo-org/active-example/overview")
     assert ov.status_code == 200
     ov_data = ov.json()
-    assert ov_data["repository"]["full_name"] == "fastapi/fastapi"
+    assert ov_data["repository"]["full_name"] == "demo-org/active-example"
+    assert ov_data["repository"]["is_demo"] is True
     assert len(ov_data["health_breakdown"]) == 5
     assert "confidence" in ov_data["health_breakdown"]["maintenance_cadence"]
     assert "explanation" in ov_data["health_breakdown"]["maintenance_cadence"]
     assert len(ov_data["weekly_rollups"]) >= 50
 
-    quests = await client.get("/api/repos/fastapi/fastapi/quests")
+    quests = await client.get("/api/repos/demo-org/active-example/quests")
     assert quests.status_code == 200
     q_data = quests.json()
     assert len(q_data["starter_issues"]) >= 1
     assert "difficulty" in q_data["starter_issues"][0]
     assert "opportunity_score" in q_data["starter_issues"][0]
 
-    network = await client.get("/api/repos/fastapi/fastapi/network")
+    network = await client.get("/api/repos/demo-org/active-example/network")
     assert network.status_code == 200
     net_data = network.json()
     assert len(net_data["nodes"]) > 0
     assert len(net_data["links"]) > 0
 
-    cmp_resp = await client.get("/api/compare?repos=fastapi/fastapi,vitejs/vite")
+    cmp_resp = await client.get("/api/compare?repos=demo-org/active-example,demo-org/stable-example")
     assert cmp_resp.status_code == 200
     assert len(cmp_resp.json()["repositories"]) == 2
 
 
 async def test_analyze_returns_cached_for_fresh_repo(client: AsyncClient) -> None:
-    resp = await client.post("/api/repos/analyze", json={"repo": "https://github.com/fastapi/fastapi"})
+    resp = await client.post(
+        "/api/repos/analyze", json={"repo": "https://github.com/demo-org/active-example"}
+    )
     assert resp.status_code == 200
     body = resp.json()
     assert body["cached"] is True
-    assert body["full_name"] == "fastapi/fastapi"
+    assert body["full_name"] == "demo-org/active-example"
 
 
 async def test_analyze_rejects_invalid_slug(client: AsyncClient) -> None:
