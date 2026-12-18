@@ -183,7 +183,7 @@ erDiagram
 - **Why Bayesian shrinkage on PR merge rate:** A repository with 2/2 merged external PRs has a raw merge rate of 100%, which would otherwise rank alongside a project merging 45/48 PRs. Smoothing toward a 50% prior `(merged + 2.5) / (closed_or_merged + 5.0)` and capping pillar scores below 5 PRs prevents tiny samples from inflating scores.
 - **Why separate maintainer response time from first human response time:** If an outside contributor comments on a new PR after 10 minutes while maintainers take 9 days to review it, measuring generic first-non-author comments hides review latency. GitQuest tracks both metrics separately.
 - **Why 4 maintenance states instead of Active / Abandoned:** Low commit churn does not equal abandonment—stable libraries routinely go months between releases while answering issues promptly. Distinguishing **Active**, **Stable**, **At Risk**, and **Abandoned** avoids penalizing finished, well-tended libraries while catching silent backlog decay early.
-- **Security defaults:** GitHub OAuth requests only `read:user` scope, stores sessions in `HttpOnly` `SameSite=Lax` cookies (24h JWT lifetime), enforces sliding-window IP rate limits and active job caps on `POST /api/repos/analyze`, and restricts CORS methods/headers based on `ENVIRONMENT`.
+- **Security defaults:** GitHub OAuth requests only `read:user` scope, stores sessions in `HttpOnly` `SameSite=Lax` cookies (24h JWT lifetime), enforces sliding-window IP rate limits and active job caps on `POST /api/repos/analyze` (`X-Forwarded-For` is ignored unless `TRUST_PROXY_HEADERS=true` behind a trusted proxy), and restricts CORS methods/headers based on `ENVIRONMENT`.
 
 ---
 
@@ -207,7 +207,7 @@ erDiagram
 
 ## Verification
 
-Run linting, backend tests (`29` pytest tests across API routes, Alembic migrations, scoring, security, and sync worker), frontend tests (`4` Vitest + React Testing Library tests), and the production frontend build locally:
+Run linting, backend tests (`31` pytest tests across API routes, Alembic migrations, scoring, security, and sync worker), frontend tests (`4` Vitest + React Testing Library tests), and the production frontend build locally:
 
 **macOS / Linux:**
 ```bash

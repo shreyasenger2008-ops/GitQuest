@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     analyze_force_rate_limit_per_min: int = 2
     analyze_force_rate_limit_per_hour: int = 10
     max_concurrent_sync_jobs: int = 10
+    trust_proxy_headers: bool = False
 
     def get_cors_origins(self) -> list[str]:
         """Return deduplicated CORS allowed origins from config and dev defaults."""

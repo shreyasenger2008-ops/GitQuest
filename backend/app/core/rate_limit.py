@@ -22,12 +22,13 @@ def reset_rate_limiter() -> None:
 
 
 def extract_client_ip(request: Request) -> str:
-    """Extract caller IP address from X-Forwarded-For or connection client host."""
-    forwarded_for = request.headers.get("x-forwarded-for")
-    if forwarded_for:
-        first_ip = forwarded_for.split(",", 1)[0].strip()
-        if first_ip:
-            return first_ip
+    """Extract caller IP from X-Forwarded-For only when proxy headers are trusted."""
+    if get_settings().trust_proxy_headers:
+        forwarded_for = request.headers.get("x-forwarded-for")
+        if forwarded_for:
+            first_ip = forwarded_for.split(",", 1)[0].strip()
+            if first_ip:
+                return first_ip
     if request.client and request.client.host:
         return request.client.host
     return "unknown"

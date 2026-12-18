@@ -198,40 +198,98 @@ async def test_analyze_rate_limit_standard_and_force(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("app.api.repos.enqueue_sync_job", AsyncMock())
+    monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
+    get_settings.cache_clear()
 
-    # Standard tier default: 5 requests/minute per IP
-    for _ in range(5):
-        resp = await client.post(
+    try:
+        # Standard tier default: 5 requests/minute per IP (honoring X-Forwarded-For when enabled)
+        for _ in range(5):
+            resp = await client.post(
+                "/api/repos/analyze",
+                json={"repo": "demo-org/active-example"},
+                headers={"X-Forwarded-For": "203.0.113.10"},
+            )
+            assert resp.status_code == 200
+
+        blocked = await client.post(
             "/api/repos/analyze",
             json={"repo": "demo-org/active-example"},
             headers={"X-Forwarded-For": "203.0.113.10"},
         )
-        assert resp.status_code == 200
+        assert blocked.status_code == 429
+        assert int(blocked.headers["Retry-After"]) >= 1
 
-    blocked = await client.post(
-        "/api/repos/analyze",
-        json={"repo": "demo-org/active-example"},
-        headers={"X-Forwarded-For": "203.0.113.10"},
-    )
-    assert blocked.status_code == 429
-    assert int(blocked.headers["Retry-After"]) >= 1
+        # Different IP is independent; force=true has stricter limit (2/min)
+        for _ in range(2):
+            resp = await client.post(
+                "/api/repos/analyze",
+                json={"repo": "demo-org/active-example", "force": True},
+                headers={"X-Forwarded-For": "203.0.113.11"},
+            )
+            assert resp.status_code == 200
 
-    # Different IP is independent; force=true has stricter limit (2/min)
-    for _ in range(2):
-        resp = await client.post(
+        blocked_force = await client.post(
             "/api/repos/analyze",
             json={"repo": "demo-org/active-example", "force": True},
             headers={"X-Forwarded-For": "203.0.113.11"},
         )
-        assert resp.status_code == 200
+        assert blocked_force.status_code == 429
+        assert int(blocked_force.headers["Retry-After"]) >= 1
+    finally:
+        get_settings.cache_clear()
 
-    blocked_force = await client.post(
-        "/api/repos/analyze",
-        json={"repo": "demo-org/active-example", "force": True},
-        headers={"X-Forwarded-For": "203.0.113.11"},
+
+async def test_proxy_headers_ignored_by_default_and_honored_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.core.rate_limit import extract_client_ip
+
+    fake_req = SimpleNamespace(
+        headers={"x-forwarded-for": "198.51.100.42, 10.0.0.1"},
+        client=SimpleNamespace(host="127.0.0.1"),
     )
-    assert blocked_force.status_code == 429
-    assert int(blocked_force.headers["Retry-After"]) >= 1
+
+    monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
+    get_settings.cache_clear()
+    try:
+        assert get_settings().trust_proxy_headers is False
+        assert extract_client_ip(fake_req) == "127.0.0.1"  # type: ignore[arg-type]
+
+        monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
+        get_settings.cache_clear()
+        assert get_settings().trust_proxy_headers is True
+        assert extract_client_ip(fake_req) == "198.51.100.42"  # type: ignore[arg-type]
+    finally:
+        get_settings.cache_clear()
+
+
+async def test_spoofed_rotating_xff_cannot_bypass_rate_limit_by_default(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.api.repos.enqueue_sync_job", AsyncMock())
+    monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
+    get_settings.cache_clear()
+
+    try:
+        for i in range(5):
+            resp = await client.post(
+                "/api/repos/analyze",
+                json={"repo": "demo-org/active-example"},
+                headers={"X-Forwarded-For": f"198.51.100.{i + 1}"},
+            )
+            assert resp.status_code == 200
+
+        spoofed_sixth = await client.post(
+            "/api/repos/analyze",
+            json={"repo": "demo-org/active-example"},
+            headers={"X-Forwarded-For": "198.51.100.99"},
+        )
+        assert spoofed_sixth.status_code == 429
+        assert int(spoofed_sixth.headers["Retry-After"]) >= 1
+    finally:
+        get_settings.cache_clear()
 
 
 async def test_analyze_rejects_when_concurrent_job_cap_reached(
