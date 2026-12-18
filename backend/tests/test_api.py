@@ -45,6 +45,9 @@ async def test_health_and_seeded_repos_list_and_filters(client: AsyncClient) -> 
     assert repos_resp.status_code == 200
     body = repos_resp.json()
     repos = body["repositories"]
+    assert body["total"] == 4
+    assert body["limit"] == 24
+    assert body["offset"] == 0
     assert len(repos) == 4
     assert all(r["is_demo"] is True for r in repos)
     assert {r["full_name"] for r in repos} == {
@@ -56,6 +59,30 @@ async def test_health_and_seeded_repos_list_and_filters(client: AsyncClient) -> 
     statuses = {r["activity_status"] for r in repos}
     assert statuses == {"active", "stable", "at_risk", "abandoned"}
     assert "Python" in body["available_languages"]
+
+    page1 = await client.get("/api/repos?limit=2&offset=0&sort=stars")
+    assert page1.status_code == 200
+    p1 = page1.json()
+    assert p1["total"] == 4
+    assert p1["limit"] == 2
+    assert p1["offset"] == 0
+    assert len(p1["repositories"]) == 2
+
+    page2 = await client.get("/api/repos?limit=2&offset=2&sort=stars")
+    assert page2.status_code == 200
+    p2 = page2.json()
+    assert p2["total"] == 4
+    assert len(p2["repositories"]) == 2
+    assert {r["id"] for r in p1["repositories"]}.isdisjoint({r["id"] for r in p2["repositories"]})
+
+    q_resp = await client.get("/api/repos?q=abandoned")
+    assert q_resp.status_code == 200
+    assert q_resp.json()["total"] == 1
+    assert q_resp.json()["repositories"][0]["full_name"] == "demo-org/abandoned-example"
+
+    fast_resp = await client.get("/api/repos?sort=response_time")
+    assert fast_resp.status_code == 200
+    assert len(fast_resp.json()["repositories"]) == 4
 
     at_risk_resp = await client.get("/api/repos?status=at_risk")
     assert at_risk_resp.status_code == 200

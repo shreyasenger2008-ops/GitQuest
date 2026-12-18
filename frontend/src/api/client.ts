@@ -229,6 +229,8 @@ export interface ListReposParams {
   language?: string;
   minHealth?: number;
   sort?: string;
+  limit?: number;
+  offset?: number;
 }
 
 const SESSION_PAT_KEY = "gitquest_session_pat";
@@ -279,10 +281,16 @@ export const api = {
       params.set("min_health", String(opts.minHealth));
     }
     if (opts.sort) params.set("sort", opts.sort);
+    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts.offset !== undefined) params.set("offset", String(opts.offset));
     const qs = params.toString();
-    return apiFetch<{ repositories: RepoCard[]; available_languages: string[] }>(
-      `/api/repos${qs ? `?${qs}` : ""}`
-    );
+    return apiFetch<{
+      repositories: RepoCard[];
+      total: number;
+      limit: number;
+      offset: number;
+      available_languages: string[];
+    }>(`/api/repos${qs ? `?${qs}` : ""}`);
   },
   analyzeRepo: (repo: string, force = false) =>
     apiFetch<{ cached: boolean; job_id: number | null; status: string; full_name: string }>(

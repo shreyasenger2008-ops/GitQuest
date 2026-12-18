@@ -9,7 +9,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel
-from sqlalchemy import desc, func, select
+from sqlalchemy import String, cast, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.scoring import classify_issue_difficulty, score_issue_opportunity
@@ -99,58 +99,68 @@ async def list_repositories(
     language: str | None = Query(default=None),
     min_health: float | None = Query(default=None, ge=0, le=100),
     sort: str = Query(default="health"),
+    limit: int = Query(default=24, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """List analyzed/cached repositories with search, multi-filter, and sort options."""
-    stmt = select(Repository).order_by(desc(Repository.health_score), desc(Repository.stars))
-    res = await db.execute(stmt)
-    all_repos = res.scalars().all()
-
-    available_languages = sorted(
-        {r.primary_language for r in all_repos if r.primary_language}
-    )
-
-    repos = list(all_repos)
-    if q:
-        needle = q.strip().lower()
-        repos = [
-            r
-            for r in repos
-            if needle in r.full_name.lower()
-            or (r.description and needle in r.description.lower())
-            or any(needle in t.lower() for t in (r.topics_json or []))
-        ]
-    if status:
-        repos = [r for r in repos if r.activity_status.lower() == status.lower()]
-    if language:
-        repos = [
-            r
-            for r in repos
-            if r.primary_language and r.primary_language.lower() == language.lower()
-        ]
-    if min_health is not None:
-        repos = [r for r in repos if r.health_score >= min_health]
-
-    if sort == "stars":
-        repos.sort(key=lambda r: r.stars, reverse=True)
-    elif sort == "response_time":
-        repos.sort(
-            key=lambda r: (
-                (r.oss_metrics_json or {}).get("median_external_response_hours")
-                if (r.oss_metrics_json or {}).get("median_external_response_hours") is not None
-                else 1e9
+    """List analyzed/cached repositories using SQL filtering, sorting, and pagination."""
+    conditions = []
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        conditions.append(
+            or_(
+                Repository.full_name.ilike(pattern),
+                func.coalesce(Repository.description, "").ilike(pattern),
+                func.coalesce(cast(Repository.topics_json, String), "").ilike(pattern),
             )
         )
-    elif sort == "synced":
-        repos.sort(
-            key=lambda r: r.last_synced_at.timestamp() if r.last_synced_at else 0.0,
-            reverse=True,
+    if status and status.strip():
+        conditions.append(func.lower(Repository.activity_status) == status.strip().lower())
+    if language and language.strip():
+        conditions.append(
+            func.lower(func.coalesce(Repository.primary_language, "")) == language.strip().lower()
         )
+    if min_health is not None:
+        conditions.append(Repository.health_score >= min_health)
+
+    if sort == "stars":
+        order_clauses: tuple[Any, ...] = (desc(Repository.stars), desc(Repository.health_score))
+    elif sort == "response_time":
+        response_hours = func.coalesce(
+            Repository.oss_metrics_json["median_external_response_hours"].as_float(),
+            1e9,
+        )
+        order_clauses = (response_hours.asc(), desc(Repository.health_score))
+    elif sort == "synced":
+        order_clauses = (Repository.last_synced_at.desc().nulls_last(), desc(Repository.id))
     else:
-        repos.sort(key=lambda r: (r.health_score, r.stars), reverse=True)
+        order_clauses = (desc(Repository.health_score), desc(Repository.stars))
+
+    total_stmt = select(func.count(Repository.id)).where(*conditions)
+    total = int((await db.execute(total_stmt)).scalar_one() or 0)
+
+    lang_stmt = (
+        select(Repository.primary_language)
+        .where(Repository.primary_language.is_not(None), Repository.primary_language != "")
+        .distinct()
+        .order_by(Repository.primary_language)
+    )
+    available_languages = [row[0] for row in (await db.execute(lang_stmt)).all() if row[0]]
+
+    stmt = (
+        select(Repository)
+        .where(*conditions)
+        .order_by(*order_clauses)
+        .limit(limit)
+        .offset(offset)
+    )
+    repos = (await db.execute(stmt)).scalars().all()
 
     return {
         "repositories": [_serialize_repo_card(r) for r in repos],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
         "available_languages": available_languages,
     }
 

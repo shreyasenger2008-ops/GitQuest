@@ -20,6 +20,8 @@ const STATUS_FILTERS = [
   { key: "abandoned", label: "Abandoned" },
 ];
 
+const PAGE_SIZE = 24;
+
 export function ExplorePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -31,6 +33,8 @@ export function ExplorePage() {
   const [languageFilter, setLanguageFilter] = useState("");
   const [minHealth, setMinHealth] = useState(0);
   const [sortBy, setSortBy] = useState("health");
+  const [extraRepos, setExtraRepos] = useState<RepoCard[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [activeJobId, setActiveJobId] = useState<number | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [selectedForCompare, setSelectedForCompare] = useState<string[]>([]);
@@ -44,8 +48,14 @@ export function ExplorePage() {
         language: languageFilter || undefined,
         minHealth: minHealth > 0 ? minHealth : undefined,
         sort: sortBy,
+        limit: PAGE_SIZE,
+        offset: 0,
       }),
   });
+
+  useEffect(() => {
+    setExtraRepos([]);
+  }, [filterText, statusFilter, languageFilter, minHealth, sortBy]);
 
   const jobQuery = useQuery<SyncJobStatus>({
     queryKey: ["sync-job", activeJobId],
@@ -121,8 +131,34 @@ export function ExplorePage() {
     });
   };
 
-  const repos = reposQuery.data?.repositories ?? [];
+  const firstPage = reposQuery.data?.repositories ?? [];
+  const seenIds = new Set(firstPage.map((r) => r.id));
+  const repos = [...firstPage, ...extraRepos.filter((r) => !seenIds.has(r.id))];
+  const totalRepos = reposQuery.data?.total ?? repos.length;
+  const hasMore = repos.length < totalRepos;
   const availableLanguages = reposQuery.data?.available_languages ?? [];
+
+  const handleLoadMore = async () => {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    try {
+      const next = await api.listRepos({
+        q: filterText || undefined,
+        status: statusFilter || undefined,
+        language: languageFilter || undefined,
+        minHealth: minHealth > 0 ? minHealth : undefined,
+        sort: sortBy,
+        limit: PAGE_SIZE,
+        offset: repos.length,
+      });
+      setExtraRepos((prev) => {
+        const existing = new Set([...firstPage.map((r) => r.id), ...prev.map((r) => r.id)]);
+        return [...prev, ...next.repositories.filter((r) => !existing.has(r.id))];
+      });
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -288,16 +324,33 @@ export function ExplorePage() {
           </p>
         </div>
       ) : (
-        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-          {repos.map((repo, idx) => (
-            <RepoShowcaseCard
-              key={repo.id}
-              repo={repo}
-              isFirst={idx === 0}
-              selected={selectedForCompare.includes(repo.full_name)}
-              onToggleCompare={() => toggleCompare(repo.full_name)}
-            />
-          ))}
+        <div className="space-y-4">
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+            {repos.map((repo, idx) => (
+              <RepoShowcaseCard
+                key={repo.id}
+                repo={repo}
+                isFirst={idx === 0}
+                selected={selectedForCompare.includes(repo.full_name)}
+                onToggleCompare={() => toggleCompare(repo.full_name)}
+              />
+            ))}
+          </div>
+          {hasMore && (
+            <div className="flex flex-col items-center gap-2 pt-2">
+              <p className="text-xs text-slate-500">
+                Showing {repos.length} of {totalRepos} repositories
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleLoadMore()}
+                disabled={loadingMore}
+                className="rounded-md border border-[var(--border-strong)] bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                {loadingMore ? "Loading..." : "Load more"}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

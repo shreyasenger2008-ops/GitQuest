@@ -14,13 +14,14 @@ from app.db.session import Base
 
 config = context.config
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 
 
 def get_url() -> str:
     """Resolve database URL from app settings."""
+    get_settings.cache_clear()
     return get_settings().database_url
 
 
