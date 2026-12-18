@@ -38,7 +38,15 @@ def decrypt_token(cipher_token: str) -> str | None:
         return None
 
 
-def create_session_jwt(user_id: int, github_login: str, expires_hours: int = 72) -> str:
+SESSION_COOKIE_NAME = "gitquest_session"
+SESSION_JWT_EXPIRE_HOURS = 24
+
+
+def create_session_jwt(
+    user_id: int,
+    github_login: str,
+    expires_hours: int = SESSION_JWT_EXPIRE_HOURS,
+) -> str:
     """Create a signed JWT session token for an authenticated user."""
     settings = get_settings()
     now = datetime.now(timezone.utc)

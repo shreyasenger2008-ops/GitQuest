@@ -39,10 +39,29 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
 
     frontend_url: str = "http://localhost:5173"
+    cors_extra_origins: str = ""
     repo_cache_ttl_hours: int = 12
     sync_window_days: int = 365
     max_prs_per_sync: int = 300
     max_issues_per_sync: int = 250
+    analyze_rate_limit_per_min: int = 5
+    analyze_rate_limit_per_hour: int = 30
+    analyze_force_rate_limit_per_min: int = 2
+    analyze_force_rate_limit_per_hour: int = 10
+    max_concurrent_sync_jobs: int = 10
+
+    def get_cors_origins(self) -> list[str]:
+        """Return deduplicated CORS allowed origins from config and dev defaults."""
+        candidates: list[str] = []
+        if self.frontend_url.strip():
+            candidates.append(self.frontend_url.strip().rstrip("/"))
+        for raw in self.cors_extra_origins.split(","):
+            origin = raw.strip().rstrip("/")
+            if origin:
+                candidates.append(origin)
+        if self.environment.lower() != "production":
+            candidates.extend(["http://localhost:5173", "http://127.0.0.1:5173"])
+        return list(dict.fromkeys(candidates))
 
     @model_validator(mode="after")
     def _validate_security_defaults(self) -> "Settings":

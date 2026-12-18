@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { GitBranch, HelpCircle, LogOut, Search } from "lucide-react";
 
-import { api, getSessionPat, setStoredToken } from "../api/client";
+import { api, getSessionPat } from "../api/client";
 import { CapabilitiesModal } from "./CapabilitiesModal";
 import { SiteGuideTour, TOUR_STORAGE_KEY } from "./SiteGuideTour";
 
@@ -65,9 +65,12 @@ export function Shell({ children }: { children: ReactNode }) {
     setQuickRepo("");
   };
 
-  const handleLogout = () => {
-    setStoredToken(null);
-    authQuery.refetch();
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } finally {
+      await authQuery.refetch();
+    }
   };
 
   const isExplore = location.pathname === "/" || location.pathname.startsWith("/repo/");

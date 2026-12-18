@@ -9,12 +9,13 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.scoring import classify_issue_difficulty, score_issue_opportunity
 from app.api.deps import get_optional_user
 from app.core.config import get_settings
+from app.core.rate_limit import enforce_analyze_rate_limit
 from app.db.models import (
     Contributor,
     Issue,
@@ -157,10 +158,12 @@ async def list_repositories(
 @router.post("/repos/analyze")
 async def analyze_repository(
     payload: AnalyzeRepoRequest,
+    request: Request,
     user: User | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Trigger async analysis for a repository, or return cached snapshot if fresh."""
+    await enforce_analyze_rate_limit(request, force=payload.force)
     full_name = parse_repo_slug(payload.repo)
     settings = get_settings()
 
@@ -196,6 +199,20 @@ async def analyze_repository(
             "status": active_job.status,
             "full_name": active_job.repo_full_name,
         }
+
+    active_count_res = await db.execute(
+        select(func.count(SyncJob.id)).where(SyncJob.status.in_(["queued", "running"]))
+    )
+    active_count = int(active_count_res.scalar_one() or 0)
+    if active_count >= settings.max_concurrent_sync_jobs:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Sync worker queue is at capacity ({settings.max_concurrent_sync_jobs} concurrent jobs). "
+                "Please retry shortly."
+            ),
+            headers={"Retry-After": "30"},
+        )
 
     job = SyncJob(
         repository_id=existing.id if existing else None,

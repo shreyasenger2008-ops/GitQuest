@@ -1,6 +1,7 @@
 """ARQ worker entrypoint and dispatcher with local asyncio fallback."""
 
 import asyncio
+import logging
 from typing import Any
 
 from arq import create_pool
@@ -9,6 +10,7 @@ from arq.connections import RedisSettings
 from app.core.config import get_settings
 from app.worker.sync_service import run_repository_sync
 
+logger = logging.getLogger(__name__)
 _background_tasks: set[asyncio.Task[Any]] = set()
 
 
@@ -34,7 +36,10 @@ async def enqueue_sync_job(job_id: int, override_token: str | None = None) -> No
             await pool.close()
             return
         except Exception:
-            pass
+            logger.exception(
+                "Failed to enqueue sync job %s to ARQ/Redis; falling back to in-process task.",
+                job_id,
+            )
 
     task = asyncio.create_task(run_repository_sync(job_id, override_token=override_token))
     _background_tasks.add(task)

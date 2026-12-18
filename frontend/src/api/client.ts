@@ -231,20 +231,7 @@ export interface ListReposParams {
   sort?: string;
 }
 
-const TOKEN_STORAGE_KEY = "gitquest_session_token";
 const SESSION_PAT_KEY = "gitquest_session_pat";
-
-export function getStoredToken(): string | null {
-  return localStorage.getItem(TOKEN_STORAGE_KEY);
-}
-
-export function setStoredToken(token: string | null): void {
-  if (token) {
-    localStorage.setItem(TOKEN_STORAGE_KEY, token);
-  } else {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-  }
-}
 
 export function getSessionPat(): string | null {
   return sessionStorage.getItem(SESSION_PAT_KEY);
@@ -260,15 +247,15 @@ export function setSessionPat(pat: string | null): void {
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getStoredToken();
   const headers = new Headers(init?.headers);
   if (!headers.has("Content-Type") && init?.body) {
     headers.set("Content-Type", "application/json");
   }
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  const resp = await fetch(path, { ...init, headers });
+  const resp = await fetch(path, {
+    ...init,
+    credentials: "include",
+    headers,
+  });
   if (!resp.ok) {
     let detail = `Request failed (${resp.status})`;
     try {
@@ -322,5 +309,6 @@ export const api = {
   compareRepos: (slugs: string[]) =>
     apiFetch<CompareResponse>(`/api/compare?repos=${encodeURIComponent(slugs.join(","))}`),
   getMe: () => apiFetch<AuthState>("/api/auth/me"),
+  logout: () => apiFetch<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
   getOAuthStatus: () => apiFetch<{ oauth_configured: boolean }>("/api/auth/github/status"),
 };

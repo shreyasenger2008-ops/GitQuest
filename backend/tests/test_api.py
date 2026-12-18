@@ -6,6 +6,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.core.rate_limit import reset_rate_limiter
 from app.db.seed import seed_demo_repositories_if_empty
 from app.db.session import Base, get_db
 from app.main import app
@@ -13,6 +14,7 @@ from app.main import app
 
 @pytest.fixture
 async def client() -> AsyncGenerator[AsyncClient, None]:
+    reset_rate_limiter()
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

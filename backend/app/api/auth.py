@@ -3,7 +3,7 @@
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_optional_user
 from app.core.config import get_settings
 from app.core.security import (
+    SESSION_COOKIE_NAME,
+    SESSION_JWT_EXPIRE_HOURS,
     create_oauth_state,
     create_session_jwt,
     encrypt_token,
@@ -44,7 +46,7 @@ async def github_login() -> RedirectResponse:
         {
             "client_id": settings.github_client_id,
             "redirect_uri": settings.github_redirect_uri,
-            "scope": "read:user public_repo",
+            "scope": "read:user",
             "state": create_oauth_state(),
         }
     )
@@ -112,7 +114,32 @@ async def github_callback(
     await db.refresh(user)
 
     jwt_token = create_session_jwt(user.id, user.login)
-    return RedirectResponse(f"{settings.frontend_url}/auth/callback#token={jwt_token}")
+    redirect_target = f"{settings.frontend_url.rstrip('/')}/auth/callback"
+    response = RedirectResponse(redirect_target, status_code=302)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=jwt_token,
+        max_age=SESSION_JWT_EXPIRE_HOURS * 3600,
+        httponly=True,
+        samesite="lax",
+        secure=settings.environment.lower() == "production",
+        path="/",
+    )
+    return response
+
+
+@router.post("/logout")
+async def logout(response: Response) -> dict:
+    """Clear the HttpOnly session cookie."""
+    settings = get_settings()
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=settings.environment.lower() == "production",
+    )
+    return {"ok": True}
 
 
 @router.get("/me")
