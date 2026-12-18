@@ -1,5 +1,7 @@
 # GitQuest
 
+[![CI](https://github.com/shreyasenger2008-ops/GitQuest/actions/workflows/ci.yml/badge.svg)](https://github.com/shreyasenger2008-ops/GitQuest/actions/workflows/ci.yml)
+
 **GitQuest** is an open-source GitHub repository intelligence platform built to help contributors evaluate project maintenance, maintainer responsiveness, collaboration dynamics, and starter opportunities before writing a single line of code.
 
 ---
